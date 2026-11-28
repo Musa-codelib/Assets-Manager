@@ -1,0 +1,1139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Asset Manager</title>
+<style>
+  :root {
+    --face: #c0c0c0; --hilite: #ffffff; --light: #dfdfdf;
+    --shadow: #808080; --dark: #0a0a0a;
+    --navy: #000080; --teal: #008080; --danger: #a80000; --dangerbg: #a80000;
+    --paper: #ffffff; --ink: #000000; --muted: #404040;
+    --hover: #d6d6d6; --rowhover: #eceff7; --link: #000080;
+  }
+  /* night shift: same bevels, easier on the eyes */
+  body.dark {
+    --teal: #0b3333; --face: #2e2e2e; --hilite: #6e6e6e; --light: #3f3f3f;
+    --shadow: #161616; --dark: #000000;
+    --navy: #26266e; --danger: #ff7b7b; --dangerbg: #8f2020;
+    --paper: #171717; --ink: #e6e6e6; --muted: #9e9e9e;
+    --hover: #3d3d3d; --rowhover: #262b36; --link: #aeb9ff;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: var(--teal); color: var(--ink);
+    font: 12px/1.45 "MS Sans Serif", Tahoma, Geneva, Verdana, sans-serif;
+  }
+  ::selection { background: var(--navy); color: #fff; }
+
+  button {
+    font: inherit; background: var(--face); color: var(--ink); border: none;
+    border-radius: 0; padding: 4px 12px; cursor: pointer;
+    box-shadow: inset -1px -1px 0 var(--dark), inset 1px 1px 0 var(--hilite),
+                inset -2px -2px 0 var(--shadow), inset 2px 2px 0 var(--light);
+  }
+  button:active:not(:disabled) {
+    box-shadow: inset 1px 1px 0 var(--shadow), inset -1px -1px 0 var(--hilite),
+                inset 2px 2px 0 var(--dark), inset -2px -2px 0 var(--light);
+  }
+  button:disabled {
+    color: var(--shadow); text-shadow: 1px 1px 0 var(--hilite); cursor: default;
+  }
+  button.primary { background: var(--navy); color: #fff; font-weight: bold; }
+  button.primary:disabled { background: var(--face); color: var(--shadow); }
+  button.danger { background: var(--dangerbg); color: #fff; font-weight: bold; }
+  button.danger:disabled { background: var(--face); color: var(--shadow); }
+  button.small { padding: 2px 10px; font-size: 11px; }
+
+  /* the app window */
+  .win {
+    position: absolute; top: 8px; left: 8px; right: 8px; bottom: 40px;
+    background: var(--face);
+    box-shadow: inset -1px -1px 0 var(--dark), inset 1px 1px 0 var(--light),
+                inset -2px -2px 0 var(--shadow), inset 2px 2px 0 var(--hilite);
+    display: flex; flex-direction: column; padding: 3px;
+  }
+  .titlebar {
+    display: flex; align-items: center; gap: 6px;
+    background: var(--navy); color: #fff; padding: 4px 4px 4px 6px;
+    font-weight: bold; user-select: none; flex: 0 0 auto;
+  }
+  .titlebar .ticon { font-size: 12px; }
+  .titlebar .ttext {
+    flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    letter-spacing: .2px;
+  }
+  .wbody { flex: 1; display: flex; min-height: 0; }
+  #side {
+    flex: 0 0 250px; width: 250px; background: var(--face); min-height: 0;
+    border-right: 1px solid var(--shadow); overflow-y: auto;
+  }
+  body.noside #side { display: none; }
+  .shead {
+    font-size: 11px; font-weight: bold; color: var(--muted);
+    padding: 10px 10px 4px; letter-spacing: 1px;
+  }
+  .sidehint { padding: 10px 12px; color: var(--muted); font-size: 11px; }
+
+  .trow {
+    display: flex; align-items: center; gap: 5px;
+    padding: 3px 8px 3px 10px; font-size: 12px; cursor: pointer;
+    white-space: nowrap; user-select: none;
+  }
+  .trow:hover { background: var(--hover); }
+  .trow.sel { background: var(--navy); color: #fff; }
+  .trow.sel .tname, .trow.sel .chev { color: #fff; }
+  .trow.sel .tcnt { color: #cfd4ff; }
+  .trow .chev {
+    width: 13px; flex: 0 0 13px; font-size: 8px; color: var(--muted);
+    text-align: center;
+  }
+  .trow .chev.open { transform: rotate(90deg); }
+  .trow .chev.leaf { visibility: hidden; }
+  .trow .tic { flex: 0 0 auto; font-size: 11px; }
+  .trow .tname { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  .troot .tname { font-weight: bold; }
+  .trow.off .htag { opacity: 1; }
+  .htag {
+    flex: 0 0 auto; font-size: 9px; font-weight: bold; letter-spacing: .5px;
+    color: var(--muted); background: var(--paper); padding: 0 5px;
+    box-shadow: inset 1px 1px 0 var(--shadow), inset -1px -1px 0 var(--hilite);
+  }
+  .htag.miss { color: var(--danger); }
+  .trow .rmx {
+    flex: 0 0 auto; width: 16px; height: 15px; padding: 0;
+    font-size: 9px; line-height: 1; font-weight: bold;
+  }
+  /* Color gradient for remove buttons by depth: red → orange → yellow → gray */
+  .trow[data-depth="0"] .rmx { color: #ff3b3b; }               /* level 0: bright red (root) */
+  .trow[data-depth="1"] .rmx { color: #ff6b4a; }               /* level 1: red-orange */
+  .trow[data-depth="2"] .rmx { color: #ff9f43; }               /* level 2: orange */
+  .trow[data-depth="3"] .rmx { color: #ffc93c; }               /* level 3: yellow-orange */
+  .trow[data-depth="4"] .rmx { color: #a8a8a8; }               /* level 4+: gray */
+  .trow[data-depth="5"] .rmx,
+  .trow[data-depth="6"] .rmx,
+  .trow[data-depth="7"] .rmx { color: #a8a8a8; }
+  /* scan button: green, sits next to the depth-coloured remove button */
+  .trow .scnx {
+    flex: 0 0 auto; width: 16px; height: 15px; padding: 0;
+    font-size: 10px; line-height: 1; font-weight: bold;
+    color: #2fbf4f;
+  }
+  .row4 [data-act="removefile"] { color: #ff3b3b; }            /* asset: same as root */
+  .trow .tcnt { color: var(--muted); font-size: 10px; flex: 0 0 auto; }
+
+  /* classic square checkbox */
+  input[type="checkbox"] {
+    appearance: none; -webkit-appearance: none;
+    width: 13px; height: 13px; margin: 0; flex: 0 0 auto; cursor: pointer;
+    background: var(--paper); display: inline-grid; place-content: center;
+    box-shadow: inset 1px 1px 0 var(--shadow), inset -1px -1px 0 var(--hilite),
+                inset 2px 2px 0 var(--dark), inset -2px -2px 0 var(--light);
+  }
+  input[type="checkbox"]::before {
+    content: "✓"; display: none; font-size: 9px; font-weight: bold;
+    line-height: 1; color: var(--ink);
+  }
+  input[type="checkbox"]:checked::before { display: block; }
+
+  #content {
+    flex: 1; min-width: 0; min-height: 0;
+    display: flex; flex-direction: column;
+  }
+  .toolbar {
+    display: flex; gap: 4px; padding: 4px 6px; flex: 0 0 auto; flex-wrap: wrap;
+    border-bottom: 1px solid var(--shadow);
+    box-shadow: 0 1px 0 var(--hilite);
+  }
+  #btnTheme { margin-left: auto; }   /* theme sits at the far right of the toolbar */
+  .controls {
+    display: flex; gap: 6px; align-items: center; flex-wrap: wrap;
+    padding: 8px 8px 6px; flex: 0 0 auto;
+  }
+  #q {
+    flex: 1; min-width: 150px; background: var(--paper); color: var(--ink);
+    border: none; border-radius: 0; padding: 4px 7px; font: inherit;
+    -webkit-appearance: none; appearance: none; outline: none;
+    box-shadow: inset 1px 1px 0 var(--shadow), inset -1px -1px 0 var(--hilite),
+                inset 2px 2px 0 var(--dark), inset -2px -2px 0 var(--light);
+  }
+  #q:focus { outline: 1px dotted var(--muted); outline-offset: -4px; }
+   .typechecks { display: flex; gap: 12px; align-items: center; }
+  .typechecks label {
+    display: flex; align-items: center; gap: 4px;
+    font-size: 12px; cursor: pointer; user-select: none;
+  }
+  .typechecks input[type="checkbox"] { flex: 0 0 auto; }
+
+  .progress-wrap { padding: 0 8px; flex: 0 0 auto; }
+  #progress { display: none; margin: 2px 0 4px; }
+  #progress.show { display: block; }
+  #progress.show .cancelbtn { display: inline-block; }
+  .bar {
+    height: 16px; background: var(--paper); padding: 2px;
+    box-shadow: inset 1px 1px 0 var(--shadow), inset -1px -1px 0 var(--hilite),
+                inset 2px 2px 0 var(--dark), inset -2px -2px 0 var(--light);
+  }
+  #barfill {
+    height: 100%; width: 0%;
+    background: repeating-linear-gradient(90deg,
+      var(--navy) 0 8px, var(--face) 8px 10px);
+  }
+  #ptext {
+    font-size: 11px; color: var(--ink); margin-top: 2px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .cancelbtn {
+    display: none; font-size: 11px; padding: 2px 10px; margin-top: 4px;
+    color: var(--danger);
+  }
+  main#results {
+    flex: 1; min-height: 0; overflow-y: auto; margin: 0 8px 8px;
+    background: var(--paper);
+    box-shadow: inset 1px 1px 0 var(--shadow), inset -1px -1px 0 var(--hilite),
+                inset 2px 2px 0 var(--dark), inset -2px -2px 0 var(--light);
+  }
+  .item { padding: 7px 10px; border-bottom: 1px solid var(--light); }
+  .item:hover { background: var(--rowhover); }
+  .row1 { display: flex; align-items: center; gap: 8px; }
+  .icon { font-size: 13px; }
+  .name { font-weight: bold; word-break: break-word; }
+  .badge {
+    font-size: 9px; letter-spacing: .5px; color: var(--ink);
+    background: var(--face); padding: 1px 6px;
+    box-shadow: inset 1px 1px 0 var(--shadow), inset -1px -1px 0 var(--hilite);
+  }
+  .meta { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; }
+  .desc { color: var(--muted); font-size: 12px; margin: 3px 0 0 21px; }
+  .row3 { display: flex; align-items: center; gap: 8px; margin: 4px 0 0 21px; }
+  .row4 { margin: 5px 0 0 21px; display: flex; gap: 6px; align-items: flex-start; flex-wrap: wrap; }
+  .kwbtn {
+    font-size: 11px; padding: 2px 8px; color: var(--muted);
+  }
+  .kwbtn::before { content: "▶ "; font-size: 8px; }
+  .kwbtn.open::before { content: "▼ "; }
+  .row4 > button.small { font-size: 11px; padding: 2px 8px; }
+  .kwpanel { display: none; margin-top: 4px; width: 100%; }
+  .kwpanel.show { display: block; }
+  .kwlab { font-size: 11px; font-weight: bold; color: var(--muted); letter-spacing: .3px; }
+  .kwwrap { display: flex; gap: 6px; align-items: flex-start; margin-top: 3px; }
+  .kwta {
+    flex: 1; min-width: 0; min-height: 44px; max-height: 90px; resize: vertical;
+    font: 11px/1.45 Monaco, Menlo, "Courier New", monospace;
+    background: var(--paper); color: var(--ink); border: none;
+    padding: 4px 6px; outline: none; overflow-y: auto;
+    box-shadow: inset 1px 1px 0 var(--shadow), inset -1px -1px 0 var(--hilite),
+                inset 2px 2px 0 var(--dark), inset -2px -2px 0 var(--light);
+  }
+  .kwta:focus { outline: 1px dotted var(--muted); outline-offset: -3px; }
+  .kwsave { padding: 5px 10px; font-size: 11px; }
+  .path {
+    font: 11px/1.5 Monaco, Menlo, "Courier New", monospace;
+    color: var(--link); user-select: all; word-break: break-all; flex: 1;
+  }
+  .actions { display: flex; gap: 4px; white-space: nowrap; }
+  .missing { color: var(--danger); font-weight: bold; font-size: 11px; margin-left: 4px; }
+  .empty { color: var(--muted); text-align: center; padding: 60px 20px; }
+
+  .pathchip {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--face); color: var(--link); font-weight: bold;
+    padding: 3px 6px 3px 10px; font-size: 11px; white-space: nowrap; max-width: 300px;
+    box-shadow: inset 1px 1px 0 var(--shadow), inset -1px -1px 0 var(--hilite);
+  }
+  .pathchip span { overflow: hidden; text-overflow: ellipsis; }
+  .pathchip button {
+    border: none; background: none; box-shadow: none; color: var(--ink);
+    cursor: pointer; font-size: 11px; padding: 0 3px;
+  }
+  .pathchip button:hover { color: var(--danger); }
+
+  .fallback {
+    display: flex; gap: 8px; align-items: center; padding: 6px 8px;
+    color: var(--danger); font-size: 11px; flex: 0 0 auto;
+  }
+  .fallback input {
+    flex: 0 1 380px; background: var(--paper); color: var(--ink);
+    border: none; border-radius: 0; padding: 4px 7px; font: inherit;
+    outline: none;
+    box-shadow: inset 1px 1px 0 var(--shadow), inset -1px -1px 0 var(--hilite),
+                inset 2px 2px 0 var(--dark), inset -2px -2px 0 var(--light);
+  }
+
+  .statusbar { display: flex; gap: 2px; padding: 2px; flex: 0 0 auto; }
+  .scell {
+    box-shadow: inset 1px 1px 0 var(--shadow), inset -1px -1px 0 var(--hilite);
+    padding: 3px 8px; font-size: 11px; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis;
+  }
+  #sub { flex: 0 1 auto; max-width: 46%; }
+  #lastline { flex: 1; }
+  #lastline b { font-weight: bold; }
+
+  /* taskbar */
+  #taskbar {
+    position: fixed; left: 0; right: 0; bottom: 0; height: 32px; z-index: 100;
+    background: var(--face);
+    box-shadow: inset 0 1px 0 var(--hilite), inset 0 2px 0 var(--light);
+    display: flex; align-items: center; gap: 4px; padding: 3px 4px;
+  }
+  #taskbar button { font-size: 11px; padding: 3px 10px; }
+  .tray {
+    margin-left: auto; padding: 3px 10px; font-size: 11px; min-width: 66px;
+    text-align: center;
+    box-shadow: inset 1px 1px 0 var(--shadow), inset -1px -1px 0 var(--hilite);
+  }
+
+  #toast {
+    position: fixed; bottom: 42px; left: 50%; transform: translateX(-50%);
+    background: var(--face); color: var(--link); font-weight: bold;
+    padding: 6px 14px; font-size: 11px; opacity: 0; transition: opacity .15s;
+    pointer-events: none; z-index: 200;
+    box-shadow: inset -1px -1px 0 var(--dark), inset 1px 1px 0 var(--hilite),
+                inset -2px -2px 0 var(--shadow), inset 2px 2px 0 var(--light),
+                2px 2px 0 rgba(0, 0, 0, .35);
+  }
+  #toast.show { opacity: 1; }
+
+  .hidden { display: none !important; }
+  .dim { color: var(--muted); font-size: 11px; }
+
+  ::-webkit-scrollbar { width: 16px; height: 16px; }
+  ::-webkit-scrollbar-track { background: var(--light); }
+  ::-webkit-scrollbar-thumb {
+    background: var(--face);
+    box-shadow: inset -1px -1px 0 var(--dark), inset 1px 1px 0 var(--hilite),
+                inset -2px -2px 0 var(--shadow), inset 2px 2px 0 var(--light);
+  }
+  @media (max-width: 880px) {
+    #side {
+      position: fixed; left: 0; top: 35px; bottom: 66px; z-index: 90;
+      box-shadow: 3px 0 8px rgba(0, 0, 0, .45);
+      border-right: 2px solid var(--shadow);
+    }
+    .toolbar, .controls { flex-wrap: wrap; }
+  }
+</style>
+</head>
+<body>
+<div class="win">
+  <div class="titlebar">
+    <span class="ticon">📼</span>
+    <span class="ttext">Asset Manager — Asset Indexer</span>
+  </div>
+  <div class="wbody">
+    <div id="side">
+      <div class="shead">FOLDERS</div>
+      <div id="tree"><div class="sidehint">loading…</div></div>
+    </div>
+    <div id="content">
+      <div class="toolbar">
+        <button id="btnSide" title="Show / hide the folder sidebar">🗂 Sidebar</button>
+        <button id="btnAdd" title="Choose a folder to index">＋ Add Folder</button>
+        <button id="btnBackup" title="Manage index backups">📦 Backups</button>
+        <button id="btnUpdate" class="primary" title="Scan for new / changed files">Refresh Index</button>
+        <button id="btnTheme" title="Switch between the classic and night theme">🌙 Theme</button>
+      </div>
+
+      <div id="addfallback" class="fallback hidden">
+        <span id="fberr"></span>
+        <input id="fbpath" placeholder="/path/to/folder">
+        <button id="fbadd" class="small">Add</button>
+      </div>
+
+      <div class="controls">
+        <input id="q" type="search" placeholder="Search assets…" autofocus>
+        <div id="pathchip" class="pathchip hidden" title="">
+          <span id="pcname"></span><button id="pcx" title="Clear folder filter">✕</button>
+        </div>
+        <div class="typechecks" id="typechecks">
+          <label><input type="checkbox" data-t="video" checked> Video</label>
+          <label><input type="checkbox" data-t="image" checked> Image</label>
+          <label><input type="checkbox" data-t="audio" checked> Audio</label>
+        </div>
+      </div>
+
+      <div class="progress-wrap">
+        <div id="progress">
+          <div id="scanInfo" style="font-size:11px;color:var(--muted);margin-bottom:4px;"></div>
+          <div class="bar"><div id="barfill"></div></div>
+          <div id="ptext"></div>
+          <button id="btnCancel" class="cancelbtn">✕ Cancel Scan</button>
+        </div>
+      </div>
+
+      <div id="backupModal" class="hidden" style="position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);z-index:200;display:flex;align-items:center;justify-content:center;">
+        <div style="background:var(--face);padding:16px;max-width:500px;max-height:80vh;overflow-y:auto;box-shadow:4px 4px 0 rgba(0,0,0,0.3);">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+            <h3 style="margin:0;font-size:14px;">📦 Index Backups</h3>
+            <button id="closeBackupModal" style="padding:2px 8px;">✕</button>
+          </div>
+          <div style="margin-bottom:12px;">
+            <button id="btnCreateBackup" class="small">Create Backup Now</button>
+          </div>
+          <div id="backupList"></div>
+          <div id="backupSelBar" class="hidden" style="display:flex;gap:8px;align-items:center;margin-top:12px;padding-top:10px;border-top:1px solid var(--shadow);">
+            <label style="display:flex;align-items:center;gap:5px;font-size:11px;cursor:pointer;">
+              <input type="checkbox" id="backupSelectAll"> Select all
+            </label>
+            <span id="backupSelCount" style="font-size:11px;color:var(--muted);margin-left:auto;"></span>
+            <button id="btnDeleteSelected" class="small" style="color:var(--danger);" disabled>Delete Selected</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Type selection modal (shown after folder is selected or for refresh) -->
+      <div id="typeModal" class="hidden" style="position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);z-index:200;display:flex;align-items:center;justify-content:center;">
+        <div style="background:var(--face);padding:20px;min-width:400px;box-shadow:4px 4px 0 rgba(0,0,0,0.3);">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+            <h3 id="typeModalTitle" style="margin:0;font-size:14px;">📁 Select Asset Types</h3>
+            <button id="closeTypeModal" style="padding:2px 8px;">✕</button>
+          </div>
+          <div id="typeModalPath" style="font-size:11px;color:var(--muted);margin-bottom:16px;padding:8px;background:var(--paper);border:1px inset var(--shadow);word-break:break-all;"></div>
+          <div style="margin-bottom:16px;font-size:12px;">Choose which file types to include:</div>
+          <div style="display:flex;gap:16px;margin-bottom:20px;">
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+              <input type="checkbox" id="typeVideo" checked> 🎬 Video
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+              <input type="checkbox" id="typeImage" checked> 🖼 Image
+            </label>
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+              <input type="checkbox" id="typeAudio" checked> 🎵 Audio
+            </label>
+          </div>
+          <div style="display:flex;gap:8px;justify-content:flex-end;">
+            <button id="cancelTypeModal" class="small">Cancel</button>
+            <button id="confirmTypeModal" class="small primary">Start</button>
+          </div>
+        </div>
+      </div>
+
+      <main id="results"></main>
+    </div>
+  </div>
+  <div class="statusbar">
+    <div class="scell" id="sub">loading…</div>
+    <div class="scell" id="lastline"></div>
+  </div>
+</div>
+
+<div id="taskbar">
+  <button id="btnReindex" class="danger" title="Kill &amp; reindex — re-runs the model on every file. The slow, heavy operation.">☠ Kill &amp; Reindex</button>
+  <label id="dupWrap" style="display:flex;align-items:center;gap:4px;margin-left:8px;font-size:11px;cursor:pointer;user-select:none;">
+    <input type="checkbox" id="btnDupes" title="Show/hide duplicate files (same name + same size)">
+    <span>Duplicates</span>
+  </label>
+  <span class="tray" id="clock"></span>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const ICON = { video: "🎬", image: "🖼️", audio: "🔊" };
+let curTypes = ["video", "image", "audio"], curPath = null, lastStatus = null, debounceTimer = null;
+let showDupes = false;  // duplicates mode toggle
+let lastTree = null, treeSeeded = false;
+const treeOpen = new Set();
+
+const esc = s => String(s ?? "").replace(/[&<>"']/g,
+  c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+function humanSize(n) {
+  if (n == null) return "";
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(0) + " KB";
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + " MB";
+  return (n / 1073741824).toFixed(2) + " GB";
+}
+
+function toast(msg) {
+  const t = $("#toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(t._h);
+  t._h = setTimeout(() => t.classList.remove("show"), 1400);
+}
+
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  return r.json();
+}
+
+function renderStatus(s) {
+  lastStatus = s;
+  const c = s.counts || {};
+  const total = s.total_files ?? 0;
+  const bits = [];
+  if (total) bits.push(`${total.toLocaleString()} assets` +
+    ` · ${c.video || 0} video · ${c.image || 0} image · ${c.audio || 0} audio`);
+  else bits.push("index is empty");
+  if (!s.has_fts) bits.push("(⚠ FTS5 unavailable — basic search mode)");
+  $("#sub").textContent = bits.join("   ·   ");
+
+  const p = $("#progress");
+  if (s.running) {
+    p.classList.add("show");
+    const pct = s.total ? Math.round(s.done / s.total * 100) : 0;
+    $("#barfill").style.width = pct + "%";
+    
+    // Show scan folder and types
+    const folderInfo = s.scan_folder || "Scanning…";
+    const typesInfo = s.scan_types && s.scan_types.length > 0 
+      ? s.scan_types.map(t => t === "video" ? "🎬" : t === "image" ? "🖼" : "🎵").join(" ")
+      : "🎬 🖼 🎵";
+    $("#scanInfo").textContent = `📁 ${folderInfo}   ·   ${typesInfo}`;
+    
+    $("#ptext").textContent = `Indexing ${s.done}/${s.total || "…"} — ${s.current || ""}`;
+    $("#btnUpdate").disabled = true;
+    $("#btnReindex").disabled = true;
+    $("#btnAdd").disabled = true;  // FIX: disable during scan
+  } else {
+    p.classList.remove("show");
+    $("#scanInfo").textContent = "";
+    $("#btnUpdate").disabled = false;
+    $("#btnReindex").disabled = false;
+    $("#btnAdd").disabled = false;  // FIX: re-enable after scan
+    const l = s.last;
+    if (l) {
+      let t = `Last update: <b>${l.added} added</b>, ${l.updated} updated, ` +
+              `${l.renamed} renamed, ${l.removed} removed, ${l.failed} failed` +
+              ` (${l.seconds}s)`;
+      if (l.failed > 0) t += ` — <span style="color:var(--danger)">${l.failed} failed, see Terminal</span>`;
+      $("#lastline").innerHTML = t;
+    }
+  }
+}
+
+async function loadTree() {
+  const t = await api("/api/tree");
+  lastTree = t.roots || [];
+  if (!treeSeeded && lastTree.length) {         // start with roots expanded
+    lastTree.forEach(r => treeOpen.add(r.path));
+    treeSeeded = true;
+  }
+  renderTree();
+}
+
+function renderTree() {
+  const roots = lastTree || [];
+  if (!roots.length) {
+    $("#tree").innerHTML =
+      `<div class="sidehint">No folders yet — click “＋ Add Folder”.</div>`;
+    return;
+  }
+  $("#tree").innerHTML = roots.map(r => rowHTML(r, 0, true)).join("");
+}
+
+function rowHTML(n, depth, isRoot) {
+  const hasKids = n.children && n.children.length;
+  const open = treeOpen.has(n.path);
+  const cls = ["trow", isRoot ? "troot" : "",
+               curPath === n.path ? "sel" : "",
+               isRoot && !n.enabled ? "off" : ""].filter(Boolean).join(" ");
+  const box = isRoot ?
+    `<input type="checkbox" data-path="${esc(n.path)}" ${n.enabled ? "checked" : ""}` +
+    ` title="Show / hide this folder's results">` : "";
+  const depthAttr = ` data-depth="${depth}"`;
+  return `<div class="${cls}" data-path="${esc(n.path)}" data-root="${isRoot ? 1 : 0}"${depthAttr}` +
+      ` style="padding-left:${12 + depth * 14}px" title="${esc(n.path)}">` +
+    `<span class="chev${hasKids ? (open ? " open" : "") : " leaf"}" data-chev="${esc(n.path)}">${hasKids ? "▶" : ""}</span>` +
+    box +
+    `<span class="tic">${isRoot ? "🗂" : "📁"}</span>` +
+    `<span class="tname">${esc(n.name)}</span>` +
+    `${isRoot && !n.enabled ? '<span class="htag">hidden</span>' : ""}` +
+    `${isRoot && n.missing ? '<span class="htag miss">missing</span>' : ""}` +
+    `<span class="tcnt">${n.count ?? 0}</span>` +
+    `<button class="scnx" data-scn="${esc(n.path)}"` +
+      ` title="Scan just this folder (not the whole index) — you pick the asset types">🔍</button>` +
+    `<button class="rmx" data-rm="${esc(n.path)}" data-count="${n.count ?? 0}"` +
+      ` title="Remove this folder from the index — purges ${n.count ?? 0} entries; folder on disk untouched">✕</button>` +
+  `</div>` +
+  (hasKids && open ? n.children.map(c => rowHTML(c, depth + 1, false)).join("") : "");
+}
+
+function setPathFilter(p) {
+  curPath = p;
+  const chip = $("#pathchip");
+  if (p) {
+    $("#pcname").textContent = "📁 " + (p.split("/").pop() || p);
+    chip.title = p;
+    chip.classList.remove("hidden");
+  } else {
+    chip.classList.add("hidden");
+  }
+  renderTree();
+}
+
+function renderResults(res) {
+  const box = $("#results");
+  if (!res.results.length) {
+    let msg = "No results.";
+    if (curPath) msg = "No results in this folder.";
+    else if (lastStatus) {
+      // FIX: show more accurate message when all folders are hidden vs no roots
+      const roots = lastStatus.folders || [];
+      const hasEnabled = roots.some(r => r.enabled);
+      const hasHidden = roots.some(r => !r.enabled);
+      
+      if (!roots.length) {
+        msg = "No folders yet — click <b>＋ Add Folder</b> to choose a folder to index.";
+      } else if (!hasEnabled && hasHidden) {
+        msg = "All folders are hidden. Check a folder's checkbox to show its results.";
+      } else if (lastStatus.total_files === 0) {
+        msg = "Index is empty — press <b>Refresh Index</b>.";
+      }
+    }
+    box.innerHTML = `<div class="empty">${msg}</div>`;
+    return;
+  }
+  box.innerHTML = res.results.map(r => {
+    const meta = [];
+    if (r.type === "video" && r.duration) meta.push(r.duration.toFixed(1) + "s");
+    if (r.type === "video" && r.width) meta.push(r.width + "×" + r.height);
+    meta.push(humanSize(r.size));
+    const kw = r.keywords || "";
+    return `<div class="item">
+      <div class="row1">
+        <span class="icon">${ICON[r.type] || "📄"}</span>
+        <span class="name">${esc(r.name)}</span>
+        <span class="badge">${esc((r.ext || "").replace(".", "").toUpperCase())}</span>
+        ${r.missing ? `<span class="missing">⚠ file missing</span>` : ""}
+        <span class="meta">${meta.join(" · ")}</span>
+      </div>
+      ${r.description ? `<div class="desc">${esc(r.description)}</div>` : ""}
+      <div class="row3">
+        <span class="path">${esc(r.path)}</span>
+        <span class="actions">
+          <button class="small" data-act="reveal" data-p="${esc(r.path)}" ${r.missing ? "disabled" : ""}>Reveal</button>
+          <button class="small" data-act="copy" data-p="${esc(r.path)}">Copy Path</button>
+        </span>
+      </div>
+      <div class="row4">
+        <button class="kwbtn" data-kbtoggle="${esc(r.path)}">See Index</button>
+        ${!r.missing ? `<button class="small" data-act="reanalyze" data-p="${esc(r.path)}">Reanalyze</button>` : ""}
+        <button class="small" data-act="removefile" data-p="${esc(r.path)}">Remove</button>
+        <div class="kwpanel" id="kp-${esc(r.path).replace(/[^a-zA-Z0-9]/g, '_')}" data-path="${esc(r.path)}">
+          <span class="kwlab">Keywords (editable)</span>
+          <div class="kwwrap">
+            <textarea class="kwta" data-kp="${esc(r.path)}" title="One search word per line, or comma-separated. Edits are saved to the index immediately.">${esc(kw.replace(/, /g, "\n"))}</textarea>
+            <button class="small kwsave" data-act="savekw" data-p="${esc(r.path)}">Save</button>
+          </div>
+        </div>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+async function runSearch() {
+  if (showDupes) {
+    const res = await api("/api/duplicates");
+    renderResults(res);
+    return;
+  }
+  const q = $("#q").value.trim();
+  const limit = q ? 80 : 500;   // browse view shows more of the library at once
+  const under = curPath ? `&under=${encodeURIComponent(curPath)}` : "";
+  // FIX: if NO types are checked, send explicit empty filter (shows nothing)
+  // rather than omitting the parameter (which means "all types")
+  const typeQ = curTypes.length === 0 
+    ? "&type=none"  // impossible type name = empty result set
+    : curTypes.length < 3 
+      ? "&type=" + curTypes.join(",") 
+      : "";
+  const res = await api(`/api/search?q=${encodeURIComponent(q)}${typeQ}&limit=${limit}${under}`);
+  renderResults(res);
+}
+
+async function loadStatus() {
+  const s = await api("/api/status");
+  const wasRunning = lastStatus && lastStatus.running;
+  renderStatus(s);
+  if (wasRunning && !s.running) { runSearch(); loadTree(); }   // after a scan
+}
+
+$("#q").addEventListener("input", () => {
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(runSearch, 180);
+});
+$("#typechecks").addEventListener("change", e => {
+  const cb = e.target.closest('input[data-t]');
+  if (!cb) return;
+  curTypes = [...document.querySelectorAll('#typechecks input[data-t]:checked')]
+    .map(c => c.dataset.t);
+  // Debounce to prevent race conditions when multi-clicking
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(runSearch, 180);
+});
+$("#btnUpdate").addEventListener("click", async () => {
+  showTypeModal("refresh", null);
+});
+
+$("#btnReindex").addEventListener("click", async () => {
+  if (!confirm("Kill & reindex: the model will re-describe every file. This can take a long time. Continue?")) return;
+  await api("/api/reindex", { method: "POST", body: "{}" });
+  loadStatus();
+});
+$("#btnCancel").addEventListener("click", async () => {
+  const res = await api("/api/cancel", { method: "POST", body: "{}" });
+  if (res.canceling) {
+    toast("Canceling scan…");
+  }
+});
+
+// Backup management
+async function loadBackups() {
+  const res = await api("/api/backups");
+  const list = document.getElementById("backupList");
+  const selBar = document.getElementById("backupSelBar");
+  if (!res.backups || res.backups.length === 0) {
+    list.innerHTML = '<div style="color:var(--muted);font-size:12px;">No backups yet. Backups are created automatically when you Refresh Index or add new files.</div>';
+    selBar.classList.add("hidden");
+    return;
+  }
+  selBar.classList.remove("hidden");
+  list.innerHTML = res.backups.map(b => {
+    const reason = b.name.includes("_auto_") ? "🔄 Auto" : 
+                   b.name.includes("_pre_reindex_") ? "⚠️ Pre-Reindex" :
+                   b.name.includes("_manual_") ? "👤 Manual" : "📦 Backup";
+    return `
+    <div style="display:flex;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--shadow);">
+      <input type="checkbox" class="bksel" data-path="${esc(b.path)}" title="Select for deletion" style="cursor:pointer;">
+      <div style="flex:1">
+        <div style="font-size:11px;color:var(--muted);">${esc(reason)}</div>
+        <div style="font-size:12px;font-weight:bold;">${esc(b.created)}</div>
+        <div style="font-size:10px;color:var(--muted);">${esc(b.files)} files · ${(b.size / 1024 / 1024).toFixed(2)} MB</div>
+      </div>
+      <button class="small" data-restore="${esc(b.path)}" title="Restore this backup">Restore</button>
+    </div>
+  `}).join("");
+  updateBackupSelUI();
+}
+
+// --- multi-select deletion for backups ---
+function selectedBackupPaths() {
+  return [...document.querySelectorAll("#backupList .bksel:checked")]
+    .map(c => c.dataset.path);
+}
+function updateBackupSelUI() {
+  const n = selectedBackupPaths().length;
+  const total = document.querySelectorAll("#backupList .bksel").length;
+  document.getElementById("backupSelCount").textContent =
+    n ? `${n} of ${total} selected` : "";
+  document.getElementById("btnDeleteSelected").disabled = n === 0;
+  const all = document.getElementById("backupSelectAll");
+  all.checked = total > 0 && n === total;
+  all.indeterminate = n > 0 && n < total;
+}
+document.getElementById("backupList").addEventListener("change", e => {
+  if (e.target.closest(".bksel")) updateBackupSelUI();
+});
+document.getElementById("backupSelectAll").addEventListener("change", e => {
+  document.querySelectorAll("#backupList .bksel").forEach(c => {
+    c.checked = e.target.checked;
+  });
+  updateBackupSelUI();
+});
+document.getElementById("btnDeleteSelected").addEventListener("click", async () => {
+  const paths = selectedBackupPaths();
+  if (!paths.length) return;
+  const names = paths.map(p => p.split("/").pop());
+  const preview = names.slice(0, 5).join("\n  ") +
+    (names.length > 5 ? `\n  …and ${names.length - 5} more` : "");
+  if (!confirm(`Delete ${paths.length} backup${paths.length > 1 ? "s" : ""}?\n\n  ${preview}\n\nThis cannot be undone.`)) return;
+  const res = await api("/api/backup/delete", { method: "POST", body: JSON.stringify({ paths }) });
+  if (res.deleted) {
+    const msg = res.errors && res.errors.length
+      ? `Deleted ${res.count}, failed: ${res.errors[0]}`
+      : `Deleted ${res.count} backup${res.count > 1 ? "s" : ""}`;
+    toast(msg);
+    await loadBackups();
+  } else {
+    toast(res.error || "Delete failed");
+  }
+});
+
+$("#btnBackup").addEventListener("click", async () => {
+  document.getElementById("backupModal").classList.remove("hidden");
+  await loadBackups();
+});
+
+$("#closeBackupModal").addEventListener("click", () => {
+  document.getElementById("backupModal").classList.add("hidden");
+});
+
+$("#btnCreateBackup").addEventListener("click", async () => {
+  const res = await api("/api/backup", { method: "POST", body: JSON.stringify({ reason: "manual" }) });
+  if (res.created) {
+    toast("Backup created");
+    await loadBackups();
+  } else {
+    toast(res.error || "Backup failed");
+  }
+});
+
+document.getElementById("backupList").addEventListener("click", async e => {
+  // Handle restore backup
+  const restoreBtn = e.target.closest("[data-restore]");
+  if (!restoreBtn) return;
+  const path = restoreBtn.dataset.restore;
+  const name = path.split("/").pop();
+  if (!confirm(`Restore index from "${name}"?\n\nCurrent index will be backed up first, then replaced.`)) return;
+  const res = await api("/api/restore", { method: "POST", body: JSON.stringify({ path }) });
+  if (res.restored) {
+    toast(`Restored ${res.files} files from backup`);
+    document.getElementById("backupModal").classList.add("hidden");
+    setPathFilter(null);  // FIX: clear stale folder filter
+    loadTree();           // FIX: refresh sidebar with restored folders
+    loadStatus();
+    runSearch();
+  } else {
+    toast(res.error || "Restore failed");
+  }
+});
+$("#btnDupes").addEventListener("change", () => {
+  showDupes = document.getElementById("btnDupes").checked;
+  runSearch();
+});
+$("#results").addEventListener("click", async e => {
+  const kbt = e.target.closest(".kwbtn");
+  if (kbt) {
+    // FIX: Look up panel by data-path attribute instead of reconstructing ID
+    // This avoids the esc() mismatch issue with special characters
+    const path = kbt.dataset.kbtoggle;
+    const panel = document.querySelector(`.kwpanel[data-path="${esc(path)}"]`);
+    if (panel) {
+      const open = panel.classList.toggle("show");
+      kbt.classList.toggle("open", open);
+      kbt.textContent = open ? "Hide Index" : "See Index";
+    }
+    return;
+  }
+  const b = e.target.closest("button[data-act]");
+  if (!b) return;
+  const p = b.dataset.p;
+  const act = b.dataset.act;
+  if (act === "savekw") {
+    const ta = b.closest(".kwwrap").querySelector(".kwta");
+    const raw = (ta.value || "").trim();
+    const kw = raw.split(/[\n,]+/).map(w => w.trim()).filter(w => w).join(", ");
+    const res = await api("/api/editkw", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: p, keywords: kw }) });
+    if (res.ok) {
+      ta.value = kw.replace(/, /g, "\n");
+      toast("Keywords saved — re-search to see the change");
+    } else {
+      toast(res.error || "Save failed");
+    }
+  } else if (act === "reveal") {
+    const res = await api("/api/reveal", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: p }) });
+    if (res.ok) {
+      toast("Revealed in Finder");
+    } else {
+      toast(res.error || "Reveal failed");
+    }
+  } else if (act === "copy") {
+    navigator.clipboard.writeText(p).then(() => toast("Path copied"))
+      .catch(() => toast("Copy failed"));
+  } else if (act === "reanalyze") {
+    const short = p.split("/").pop() || p;
+    toast("Reanalyzing " + short + "…");
+    b.disabled = true;
+    try {
+      const res = await api("/api/reanalyze", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: p }) });
+      if (res.ok) {
+        toast("Reanalyzed — new description loaded");
+        runSearch();
+      } else {
+        toast(res.error || "Reanalyze failed");
+      }
+    } catch (e) {
+      toast("Reanalyze failed: " + e);
+    } finally {
+      b.disabled = false;
+    }
+  } else if (act === "removefile") {
+    const short = p.split("/").pop() || p;
+    if (!confirm(`Remove "${short}" from the index?\n\nThe file on disk is not touched.`))
+      return;
+    const res = await api("/api/removefile", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: p }) });
+    if (res.removed) {
+      toast(`Removed "${short}" from index`);
+      runSearch();
+      loadStatus();
+      loadTree();  // FIX: refresh folder counts in sidebar
+    } else {
+      toast(res.error || "Remove failed");
+    }
+  }
+});
+
+let pendingFolderPath = null;  // Store folder path while user confirms types
+let typeModalMode = "add";     // "add" or "refresh"
+
+function showTypeModal(mode, folderPath) {
+  typeModalMode = mode;
+  pendingFolderPath = folderPath;
+  
+  if (mode === "refresh") {
+    $("#typeModalTitle").textContent = "🔄 Refresh Index - Select Types";
+    $("#typeModalPath").textContent = "All indexed folders";
+    $("#confirmTypeModal").textContent = "Refresh";
+  } else if (mode === "scan") {
+    $("#typeModalTitle").textContent = "🔍 Scan This Folder - Select Types";
+    $("#typeModalPath").textContent = folderPath || "";
+    $("#confirmTypeModal").textContent = "Scan Folder";
+  } else {
+    $("#typeModalTitle").textContent = "📁 Select Asset Types to Index";
+    $("#typeModalPath").textContent = folderPath || "";
+    $("#confirmTypeModal").textContent = "Start Indexing";
+  }
+  
+  // Reset checkboxes to all checked
+  $("#typeVideo").checked = true;
+  $("#typeImage").checked = true;
+  $("#typeAudio").checked = true;
+  
+  $("#typeModal").classList.remove("hidden");
+}
+
+$("#btnAdd").addEventListener("click", async () => {
+  const b = $("#btnAdd");
+  b.disabled = true;
+  toast("Choose a folder in the dialog that just opened…");
+  let res;
+  try {
+    res = await api("/api/add", { method: "POST", body: "{}" });
+  } catch (e) {
+    res = { added: false, error: String(e) };
+  }
+  b.disabled = false;
+  
+  if (res.canceled) {
+    toast("Canceled");
+    return;
+  }
+  
+  if (res.added) {
+    // Already indexed or reactivated
+    const merged = res.adopted && res.adopted.length ?
+      ` — merged ${res.adopted.length} existing subfolder${res.adopted.length > 1 ? "s" : ""}, index kept` : "";
+    toast("Added " + res.path.split("/").pop() + " — scanning…" + merged);
+    loadStatus();
+    return;
+  }
+  
+  if (res.covered_by) {
+    toast(res.message || "Already indexed as part of that folder");
+    return;
+  }
+  
+  if (res.folder_selected) {
+    // Folder was selected via file dialog - show type selection modal
+    showTypeModal("add", res.folder_selected);
+    return;
+  }
+  
+  // Folder dialog failed - show fallback
+  $("#fberr").textContent = "Folder dialog failed: " + (res.error || "?") + " — paste a path below:";
+  $("#addfallback").classList.remove("hidden");
+  $("#fbpath").focus();
+});
+
+// Fallback: paste path manually
+$("#fbadd").addEventListener("click", async () => {
+  const path = $("#fbpath").value.trim();
+  if (!path) return;
+  showTypeModal("add", path);
+});
+
+// Type modal controls
+$("#closeTypeModal").addEventListener("click", () => {
+  $("#typeModal").classList.add("hidden");
+  pendingFolderPath = null;
+});
+
+$("#cancelTypeModal").addEventListener("click", () => {
+  $("#typeModal").classList.add("hidden");
+  pendingFolderPath = null;
+});
+
+$("#confirmTypeModal").addEventListener("click", async () => {
+  const types = [];
+  if ($("#typeVideo").checked) types.push("video");
+  if ($("#typeImage").checked) types.push("image");
+  if ($("#typeAudio").checked) types.push("audio");
+  
+  $("#typeModal").classList.add("hidden");
+  
+  if (typeModalMode === "refresh") {
+    // Refresh with type filter (only scan matching types)
+    const res = await api("/api/update", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ types: types.length > 0 ? types : null }) });
+    if (res.started) {
+      const typeNote = types.length > 0 && types.length < 3 ? ` (${types.join(", ")})` : "";
+      toast("Refreshing index" + typeNote + "…");
+    } else {
+      toast(res.error || "Refresh failed to start");
+    }
+    loadStatus();
+    return;
+  }
+
+  if (typeModalMode === "scan") {
+    // Targeted scan: only the folder picked in the tree, nothing else
+    const res = await api("/api/scan_folder", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: pendingFolderPath,
+                             types: types.length > 0 ? types : null }) });
+    if (res.started) {
+      const short = (pendingFolderPath || "").split("/").pop();
+      const typeNote = types.length > 0 && types.length < 3 ? ` (${types.join(", ")})` : "";
+      toast(`Scanning “${short}”${typeNote}…`);
+    } else {
+      toast(res.error || "Scan failed to start");
+    }
+    pendingFolderPath = null;
+    loadStatus();
+    return;
+  }
+
+  // Add folder mode
+  if (!pendingFolderPath) return;
+  
+  const res = await api("/api/addpath", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: pendingFolderPath, types: types.length < 3 ? types : null }) });
+  
+  $("#addfallback").classList.add("hidden");
+  $("#fberr").textContent = "";
+  $("#fbpath").value = "";
+  pendingFolderPath = null;
+  
+  if (res.added) {
+    const merged = res.adopted && res.adopted.length ?
+      ` — merged ${res.adopted.length} existing subfolder${res.adopted.length > 1 ? "s" : ""}, index kept` : "";
+    const typeNote = types.length < 3 ? ` (${types.join(", ")})` : "";
+    toast("Added " + res.path.split("/").pop() + typeNote + " — scanning…" + merged);
+  } else if (res.covered_by) {
+    toast(res.message || "Already indexed as part of that folder");
+  } else {
+    toast(res.error || "Could not add folder");
+  }
+  loadStatus();
+});
+$("#fbpath").addEventListener("keydown", e => {
+  if (e.key === "Enter") $("#fbadd").click();
+});
+
+$("#tree").addEventListener("click", async e => {
+  const scn = e.target.closest(".scnx");
+  if (scn) {
+    // targeted scan: ask which types, then scan only that folder
+    showTypeModal("scan", scn.dataset.scn);
+    return;
+  }
+  const rm = e.target.closest(".rmx");
+  if (rm) {
+    const p = rm.dataset.rm;
+    const short = p.split("/").pop() || p;
+    if (!confirm(`Remove “${short}” from the index?\n\n` +
+        "Its indexed entries are purged from the list — the folder on disk is not touched."))
+      return;
+    const res = await api("/api/remove", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: p, purge: true }) });
+    if (res.removed) {
+      toast(`Removed ${short} — ${res.count ?? 0} ` +
+            `${res.count === 1 ? "entry" : "entries"} purged`);
+      if (curPath && (curPath === p || curPath.startsWith(p + "/")))
+        setPathFilter(null);
+      runSearch();
+    } else {
+      toast(res.error || "Remove failed");
+    }
+    loadTree();
+    loadStatus();
+    return;
+  }
+  const row = e.target.closest(".trow");
+  if (!row || e.target.tagName === "INPUT") return;
+  const p = row.dataset.path;
+  const chev = e.target.closest(".chev");
+  if (chev && !chev.classList.contains("leaf")) {
+    treeOpen.has(p) ? treeOpen.delete(p) : treeOpen.add(p);
+    renderTree();
+    return;
+  }
+  setPathFilter(curPath === p ? null : p);   // click again to clear
+  runSearch();
+});
+$("#tree").addEventListener("change", async e => {
+  const cb = e.target.closest("input[data-path]");
+  if (!cb) return;
+  const p = cb.dataset.path;
+  const res = await api("/api/setroot", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: p, enabled: cb.checked }) });
+  if (!res.ok) {
+    cb.checked = !cb.checked;
+    toast(res.error || "Failed");
+    return;
+  }
+  toast(cb.checked ? "Folder visible — checking for changes…" :
+        "Folder hidden from search — index kept");
+  loadTree();
+  loadStatus();
+  runSearch();
+});
+$("#pcx").addEventListener("click", () => {
+  setPathFilter(null);
+  runSearch();
+});
+$("#btnSide").addEventListener("click", () => {
+  const hidden = document.body.classList.toggle("noside");
+  localStorage.setItem("am_side", hidden ? "0" : "1");
+});
+if (localStorage.getItem("am_side") === "0" ||
+    (!localStorage.getItem("am_side") && window.innerWidth < 880))
+  document.body.classList.add("noside");
+
+loadStatus();
+loadTree();
+runSearch();
+setInterval(loadStatus, 1500);
+
+// --- retro chrome -----------------------------------------------------------
+function tick() {
+  $("#clock").textContent = new Date().toLocaleTimeString([],
+    { hour: "2-digit", minute: "2-digit" });
+}
+tick();
+setInterval(tick, 5000);
+
+// theme toggle: retro by day, easier on the eyes at 2am
+if (localStorage.getItem("am_theme") === "dark") document.body.classList.add("dark");
+function applyThemeLabel() {
+  $("#btnTheme").textContent = document.body.classList.contains("dark") ?
+    "☀ Theme" : "🌙 Theme";
+}
+$("#btnTheme").addEventListener("click", () => {
+  const dark = document.body.classList.toggle("dark");
+  localStorage.setItem("am_theme", dark ? "dark" : "light");
+  applyThemeLabel();
+});
+applyThemeLabel();
+</script>
+</body>
+</html>
