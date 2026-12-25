@@ -1,0 +1,39 @@
+#!/bin/zsh
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+# Resolve project folder (works whether the .app stays in the repo or is moved to /Applications)
+BUNDLE_PARENT="$(cd "$(dirname "$0")/../../.." && pwd)"
+if [ -f "$BUNDLE_PARENT/asset_manager.py" ]; then
+  APP_DIR="$BUNDLE_PARENT"
+else
+  APP_DIR="/Users/macbook/Documents/Asset Manager"
+fi
+
+LOG="$HOME/Library/Logs/AssetManager.log"
+
+fail() {
+  osascript -e 'on run argv' \
+    -e 'display alert "Asset Manager could not start" message (item 1 of argv) as critical' \
+    -e 'end run' "$1" >/dev/null 2>&1
+  exit 1
+}
+
+cd "$APP_DIR" || fail "The project folder was not found: $APP_DIR"
+mkdir -p "$HOME/Library/Logs"
+
+# The server itself opens a working server that is already running, replaces a
+# stuck one, or starts fresh, and then opens the page.
+nohup /usr/bin/env python3 "$APP_DIR/asset_manager.py" serve --open >> "$LOG" 2>&1 &
+SERVER_PID=$!
+
+for i in {1..360}; do
+  sleep 0.25
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    wait "$SERVER_PID" && exit 0
+    fail "$(tail -n 1 "$LOG" | cut -c1-300)
+
+Details: $LOG"
+  fi
+  lsof -a -nP -p "$SERVER_PID" -iTCP -sTCP:LISTEN >/dev/null 2>&1 && exit 0
+done
+fail "It took too long to start. Details: $LOG"

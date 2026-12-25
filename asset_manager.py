@@ -15,14 +15,26 @@ Commands:
   python3 asset_manager.py roots           list registered folders
   python3 asset_manager.py scan            incremental update (new/changed only)
   python3 asset_manager.py reindex         full rebuild (re-runs model on all)
+  python3 asset_manager.py export [file]   export database (.xlsx, .csv, or .json)
   python3 asset_manager.py serve           start the search web page (default)
 """
 
 import base64
+import contextlib
+import csv
+import errno
+import fcntl
+import functools
+import hashlib
+import http.client
+import io
 import json
 import os
 import re
+import resource
 import shutil
+import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -31,9 +43,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
+
+from asset_search import SearchIndex
 
 # ---------------------------------------------------------------- config ---
 
@@ -84,10 +99,9 @@ KEYWORDS: 8-15 lowercase comma-separated search words: main subject, setting or 
 Use simple common words an editor would type to find this asset."""
 
 SEP_RE = re.compile(r"[\s_\-.()\[\]{}+,&]+")
-NONWORD_RE = re.compile(r"[^a-z0-9]")
+NONWORD_RE = re.compile(r"[^\w]|_")   # keeps Arabic, accents, ...
 BASENUM_RE = re.compile(r"^([a-z]{3,})\d+$")
 
-HAS_FTS = False
 SCAN_LOCK = threading.Lock()
 STATE = {"running": False, "done": 0, "total": 0, "current": "",
          "errors": [], "last": None, "cancel": False,
@@ -103,31 +117,39 @@ def auto_backup(trigger):
     return create_backup(trigger)
 
 
-def create_backup(reason="manual"):
-    """Create a timestamped backup of the index database."""
+def _copy_db(source, target):
+    """Consistent SQLite copy, safe even while another thread is writing."""
+    with contextlib.closing(sqlite3.connect(str(source), timeout=30.0)) as src, \
+            contextlib.closing(sqlite3.connect(str(target), timeout=30.0)) as dst:
+        src.backup(dst)
+
+
+def _backup_file(path):
+    """The resolved path if it really is a file in the backups folder, else None."""
+    p = Path(path).resolve()
+    ok = (p.parent == BACKUP_DIR.resolve() and p.is_file()
+          and p.name.startswith("asset_index_") and p.suffix == ".db")
+    return p if ok else None
+
+
+def create_backup(reason="manual", keep=None):
+    """Create a timestamped backup of the index database.
+    keep: a backup that must survive the pruning of old ones."""
     if not DB_PATH.exists():
         return None
     BACKUP_DIR.mkdir(exist_ok=True)
+    reason = re.sub(r"[^a-z0-9_]", "", str(reason).lower())[:20] or "manual"
     timestamp = time.strftime("%Y%m%d_%H%M%S")
-    backup_name = f"asset_index_{timestamp}_{reason}.db"
-    backup_path = BACKUP_DIR / backup_name
+    backup_path = BACKUP_DIR / f"asset_index_{timestamp}_{reason}.db"
     try:
-        # Force SQLite to flush WAL to main database before backup
-        conn = connect()
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        conn.close()
-        
-        # Create a temporary copy first to ensure atomic snapshot
         temp_path = backup_path.with_suffix('.db.tmp')
-        shutil.copy(DB_PATH, temp_path)
-        # Touch to ensure current timestamp
-        temp_path.touch()
-        # Atomically move to final destination
-        temp_path.rename(backup_path)
+        _copy_db(DB_PATH, temp_path)
+        temp_path.replace(backup_path)
         # Clean up old backups (keep only MAX_BACKUPS most recent)
         backups = sorted(BACKUP_DIR.glob("asset_index_*.db"), reverse=True)
         for old in backups[MAX_BACKUPS:]:
-            old.unlink()
+            if keep is None or old.resolve() != keep:
+                old.unlink()
         return str(backup_path)
     except Exception as e:
         print(f"  !! Backup failed: {e}", file=sys.stderr)
@@ -164,29 +186,58 @@ def _count_backup_files(backup_path):
 
 def restore_backup(backup_path):
     """Restore index from a backup file."""
-    if not Path(backup_path).exists():
+    source = _backup_file(backup_path)
+    if not source:
         return {"restored": False, "error": "backup file not found"}
     # FIX: don't restore while a scan is writing to the database
     if STATE.get("running"):
         return {"restored": False, "error": "cannot restore while scan is running"}
     try:
-        # Create a backup of current state before overwriting
-        create_backup("pre_restore")
-        # Force checkpoint before restoring to reconcile any pending WAL
-        conn = connect()
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        conn.close()
-        shutil.copy2(backup_path, DB_PATH)
+        # Back up the current state first, never pruning the one being restored
+        create_backup("pre_restore", keep=source)
+        _copy_db(source, DB_PATH)
         return {"restored": True, "path": backup_path,
-                "files": _count_backup_files(backup_path)}
+                "files": _count_backup_files(source)}
     except Exception as e:
         return {"restored": False, "error": str(e)}
 
 # ---------------------------------------------------------------- sqlite ---
 
 
+_SCOPE = threading.local()
+
+
+@contextlib.contextmanager
+def connection_scope():
+    """Close every connection this thread opens inside the block, errors included.
+
+    Python only frees a forgotten connection when its garbage collector happens
+    to run. Each one holds up to three open files, and the page asks for the
+    status every 1.5 seconds, so a server used to run out of files and hang.
+    """
+    outer = getattr(_SCOPE, "conns", None)
+    _SCOPE.conns = conns = []
+    try:
+        yield
+    finally:
+        _SCOPE.conns = outer
+        for conn in conns:
+            conn.close()
+
+
+def closes_connections(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        with connection_scope():
+            return fn(*args, **kwargs)
+    return wrapper
+
+
 def connect():
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
+    conns = getattr(_SCOPE, "conns", None)
+    if conns is not None:
+        conns.append(conn)      # before the PRAGMAs: they can fail too
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -194,7 +245,6 @@ def connect():
 
 
 def ensure_schema(conn):
-    global HAS_FTS
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS files (
         id INTEGER PRIMARY KEY,
@@ -216,30 +266,6 @@ def ensure_schema(conn):
         conn.execute("ALTER TABLE roots ADD COLUMN types TEXT")
     except sqlite3.OperationalError:
         pass
-    HAS_FTS = True
-    try:
-        conn.execute(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5("
-            "name, description, keywords, content='files', content_rowid='id')")
-    except sqlite3.OperationalError:
-        HAS_FTS = False
-    if HAS_FTS:
-        conn.executescript("""
-        CREATE TRIGGER IF NOT EXISTS files_ai AFTER INSERT ON files BEGIN
-            INSERT INTO files_fts(rowid, name, description, keywords)
-            VALUES (new.id, new.name, new.description, new.keywords);
-        END;
-        CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN
-            INSERT INTO files_fts(files_fts, rowid, name, description, keywords)
-            VALUES ('delete', old.id, old.name, old.description, old.keywords);
-        END;
-        CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE ON files BEGIN
-            INSERT INTO files_fts(files_fts, rowid, name, description, keywords)
-            VALUES ('delete', old.id, old.name, old.description, old.keywords);
-            INSERT INTO files_fts(rowid, name, description, keywords)
-            VALUES (new.id, new.name, new.description, new.keywords);
-        END;
-        """)
     conn.commit()
 
 
@@ -295,6 +321,8 @@ def parse_model_text(text):
                    if k.strip()]
     if not desc:
         desc = re.sub(r"\s+", " ", (text or "").strip())[:300]
+    if not kws and desc.count(",") >= 4:      # keyword list sent as description
+        kws = [k.strip().lower() for k in desc.split(",") if k.strip()]
     kws = [re.sub(r"[^a-z0-9 -]", "", k).strip() for k in kws]
     kws = [k for k in kws if k and k not in ("keywords", "description")]
     kws = dedupe(kws)[:20]          # small models can loop; keep firsts only
@@ -361,7 +389,9 @@ def probe_video(path):
     """(duration, width, height) or Nones — free metadata from ffprobe."""
     try:
         cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0",
-               "-show_entries", "stream=width,height:format=duration",
+               "-show_entries",
+               "stream=width,height:stream_side_data=rotation:"
+               "stream_tags=rotate:format=duration",
                "-of", "json", path]
         out = subprocess.run(cmd, capture_output=True, text=True,
                              timeout=120).stdout or "{}"
@@ -369,9 +399,37 @@ def probe_video(path):
         dur = j.get("format", {}).get("duration")
         dur = float(dur) if dur else None
         st = (j.get("streams") or [{}])[0]
-        return dur, st.get("width"), st.get("height")
+        w, h = st.get("width"), st.get("height")
+        rotation = (st.get("tags") or {}).get("rotate") or next(
+            (d["rotation"] for d in st.get("side_data_list", [])
+             if "rotation" in d), 0)
+        if int(float(rotation)) % 180 == 90:   # phone footage shot upright
+            w, h = h, w
+        return dur, w, h
     except Exception:
         return None, None, None
+
+
+def probe_image(path):
+    """(width, height) or (None, None) — fast metadata via macOS sips / ffprobe."""
+    try:
+        out = subprocess.run(
+            ["sips", "-g", "pixelWidth", "-g", "pixelHeight", path],
+            capture_output=True, text=True, timeout=15
+        ).stdout or ""
+        mw = re.search(r"pixelWidth:\s*(\d+)", out)
+        mh = re.search(r"pixelHeight:\s*(\d+)", out)
+        if mw and mh:
+            return int(mw.group(1)), int(mh.group(1))
+    except Exception:
+        pass
+    try:
+        _, w, h = probe_video(path)
+        if w and h:
+            return int(w), int(h)
+    except Exception:
+        pass
+    return None, None
 
 
 def make_jpeg(path, kind, tmpdir):
@@ -387,6 +445,7 @@ def make_jpeg(path, kind, tmpdir):
         subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         return (out if os.path.exists(out) else None), dur, w, h
     # image — sips is macOS built-in, handles HEIC, never upscales
+    w, h = probe_image(path)
     subprocess.run(["sips", "-s", "format", "jpeg", "-s", "formatOptions",
                     "85", "-Z", str(FRAME_SIZE), path, "--out", out],
                    capture_output=True, text=True, timeout=60)
@@ -396,7 +455,18 @@ def make_jpeg(path, kind, tmpdir):
                "-vf", f"scale={FRAME_SIZE}:{FRAME_SIZE}:force_original_aspect_ratio=decrease",
                "-q:v", "4", out]
         subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-    return (out if os.path.exists(out) else None), None, None, None
+    return (out if os.path.exists(out) else None), None, w, h
+
+
+def _split_keywords(text):
+    return [k.strip() for k in (text or "").split(",") if k.strip()]
+
+
+def _user_keywords(row):
+    """Keywords typed by hand: neither from the model nor from the filename."""
+    automatic = set(_split_keywords(row["model_keywords"]))
+    automatic.update(_split_keywords(row["name_keywords"]))
+    return [k for k in _split_keywords(row["keywords"]) if k not in automatic]
 
 
 def index_one(conn, path, log=None):
@@ -410,15 +480,12 @@ def index_one(conn, path, log=None):
         desc, mkw, dur, w, h = "", [], None, None, None
         
         # FIX: preserve user-edited keywords before overwriting
-        existing = conn.execute("SELECT keywords, model_keywords FROM files WHERE path=?", (path,)).fetchone()
-        preserved_user_kw = []
-        if existing:
-            old_kw = set((existing["keywords"] or "").split(", "))
-            old_model = set((existing["model_keywords"] or "").split(", "))
-            # Keywords not in model_keywords are user edits - preserve them
-            preserved_user_kw = [k for k in (existing["keywords"] or "").split(", ") 
-                                 if k and k not in old_model]
-        
+        existing = conn.execute(
+            "SELECT description, keywords, model_keywords, name_keywords "
+            "FROM files WHERE path=?", (path,)).fetchone()
+        preserved_user_kw = _user_keywords(existing) if existing else []
+        analysed = True
+
         if kind in ("video", "image"):
             with tempfile.TemporaryDirectory() as td:
                 frame, dur, w, h = make_jpeg(path, kind, td)
@@ -426,9 +493,14 @@ def index_one(conn, path, log=None):
                     try:
                         desc, mkw = ollama_describe(frame)
                     except Exception as e:
+                        analysed = False
                         _record_error(path, f"model: {e}")
                 else:
+                    analysed = False
                     _record_error(path, "could not extract frame/resize image")
+        if not analysed and existing:      # a failed retry must not erase work
+            desc = existing["description"] or ""
+            mkw = _split_keywords(existing["model_keywords"])
         kw = dedupe(tokens + mkw + preserved_user_kw)  # FIX: include preserved user edits
         now = time.strftime("%Y-%m-%d %H:%M:%S")
         conn.execute("""
@@ -452,7 +524,7 @@ def index_one(conn, path, log=None):
             head = desc[:90] or "(no description)"
             log(f"      {head}")
             log(f"      kw: {', '.join(kw[:10])}")
-        return True
+        return analysed
     except Exception as e:
         _record_error(path, str(e)[:200])
         return False
@@ -461,18 +533,19 @@ def index_one(conn, path, log=None):
 def rename_update(conn, old_path, new_path):
     """File moved/renamed: update path + name keywords, keep the model's work."""
     row = conn.execute(
-        "SELECT description, model_keywords FROM files WHERE path=?",
+        "SELECT keywords, model_keywords, name_keywords FROM files WHERE path=?",
         (old_path,)).fetchone()
     if not row:
         return
     tokens = name_tokens(new_path)
-    mkw = [k.strip() for k in (row["model_keywords"] or "").split(",") if k.strip()]
+    mkw = _split_keywords(row["model_keywords"])
     conn.execute("""
         UPDATE files SET path=?, name=?, ext=?, type=?, name_keywords=?,
                          keywords=?, indexed_at=? WHERE path=?
     """, (new_path, os.path.basename(new_path),
           os.path.splitext(new_path)[1].lower(), classify(new_path) or "video",
-          ", ".join(tokens), ", ".join(dedupe(tokens + mkw)),
+          ", ".join(tokens),
+          ", ".join(dedupe(tokens + mkw + _user_keywords(row))),
           time.strftime("%Y-%m-%d %H:%M:%S"), old_path))
     conn.commit()
 
@@ -487,6 +560,7 @@ def _record_error(path, msg):
 # ------------------------------------------------------------------ scan ---
 
 
+@closes_connections
 def run_scan(full=False, progress=None, log=None, root_override=None, type_filter=None,
              folder_override=None):
     """Incremental scan: index new/changed files, detect renames (single files
@@ -526,9 +600,6 @@ def run_scan(full=False, progress=None, log=None, root_override=None, type_filte
     try:
         conn = connect()
         ensure_schema(conn)
-        if full:
-            conn.execute("DELETE FROM files")
-            conn.commit()
         roots = conn.execute("SELECT path, types FROM roots WHERE enabled = 1").fetchall()
         if root_override:
             roots = [r for r in roots if r["path"] == root_override]
@@ -627,8 +698,15 @@ def run_scan(full=False, progress=None, log=None, root_override=None, type_filte
 
         stale = [p for p in db if p not in current]
         gone = [p for p in stale if not _protected(p)]
+        # Retry files whose analysis failed earlier (nothing was described).
+        undescribed = {r["path"] for r in conn.execute(
+            "SELECT path FROM files WHERE type IN ('video', 'image') "
+            "AND COALESCE(description, '') = ''")}
+        # full reindex re-describes every file found, updating rows in place:
+        # hidden or unmounted folders and hand-typed keywords are kept.
         changed = [p for p in current if p in db and
-                   (db[p][0] != current[p][0] or
+                   (full or p in undescribed or
+                    db[p][0] != current[p][0] or
                     abs(db[p][1] - current[p][1]) > 1e-6)]
 
         # renames/moves: a row whose file is really gone from disk is matched
@@ -754,65 +832,280 @@ def under_where(under, col="path"):
     return f" AND {col} LIKE ? ESCAPE '\\'", [_like_escape(under) + "/%"]
 
 
-def search(q, types=None, limit=80, under=None):
-    """Search index. types is a list like ['video','image'] or None for all."""
-    conn = connect()
-    terms = [t for t in re.findall(r"[a-z0-9]+", (q or "").lower())
-             if len(t) >= 2][:10]
-    frag_p, dparams_p = root_where(hidden_roots(conn))
-    frag_f, dparams_f = root_where(hidden_roots(conn), "f.path")
-    ufrag_p, uparams_p = under_where(under)
-    ufrag_f, uparams_f = under_where(under, "f.path")
-    
-    # Build type filter: types=['video','image'] -> "AND type IN (?,?,?)"
-    type_frag, type_params = "", []
-    if types is not None and len(types) == 0:
-        # Empty type list = no matches (user unchecked all types in UI)
-        type_frag = " AND 1=0"  # Always false = no results
-    elif types and len(types) > 0 and set(types) != {"video", "image", "audio"}:
-        type_frag = " AND type IN (" + ",".join("?" * len(types)) + ")"
-        type_params = list(types)
-    
-    if HAS_FTS:
-        if not terms:
-            tsql = "SELECT * FROM files WHERE 1=1" + frag_p + ufrag_p + type_frag
-            targs = [*dparams_p, *uparams_p, *type_params]
-            rows = conn.execute(tsql + " ORDER BY rowid DESC LIMIT ?",
-                                (*targs, limit))
-        else:
-            ftsq = " OR ".join(t + "*" for t in terms)
-            rows = conn.execute("""
-                SELECT f.*, bm25(files_fts, 10.0, 3.0, 6.0) AS score
-                FROM files f JOIN files_fts ON files_fts.rowid = f.id
-                WHERE files_fts MATCH ?""" + frag_f + ufrag_f + type_frag + """
-                ORDER BY score LIMIT ?""",
-                (ftsq, *dparams_f, *uparams_f, *type_params, limit))
-    else:
-        if not terms:
-            tsql = "SELECT * FROM files WHERE 1=1" + frag_p + ufrag_p + type_frag
-            targs = [*dparams_p, *uparams_p, *type_params]
-            rows = conn.execute(tsql + " ORDER BY rowid DESC LIMIT ?",
-                                (*targs, limit))
-        else:
-            conds = ["(name || ' ' || description || ' ' || keywords LIKE ?)"
-                     for _ in terms]
-            sql = ("SELECT * FROM files WHERE " + " OR ".join(conds) + frag_p +
-                   ufrag_p + type_frag + " LIMIT ?")
-            args = [f"%{t}%" for t in terms] + dparams_p + uparams_p + type_params
-            args.append(limit * 5)
-            rows = conn.execute(sql, args)
+_INDEX = {"signature": None, "index": None, "docs": {}}
+_INDEX_LOCK = threading.Lock()
 
-    results = []
+
+def _db_signature():
+    """Changes whenever the database is written to."""
+    signature = [str(DB_PATH)]
+    for p in (DB_PATH, Path(str(DB_PATH) + "-wal")):
+        try:
+            st = p.stat()
+            signature.append((st.st_mtime_ns, st.st_size) if st.st_size else None)
+        except OSError:
+            signature.append(None)
+    return tuple(signature)
+
+
+def search_index():
+    """The in-memory search index, rebuilt only after the database changed."""
+    with _INDEX_LOCK:
+        signature = _db_signature()
+        if signature != _INDEX["signature"]:
+            conn = connect()
+            rows = [dict(r) for r in conn.execute("SELECT * FROM files")]
+            roots = [r["path"] for r in conn.execute("SELECT path FROM roots")]
+            conn.close()
+            _INDEX["index"] = SearchIndex(rows, roots, _INDEX["docs"])
+            _INDEX["signature"] = signature
+        return _INDEX["index"]
+
+
+def _row_filter(hidden, types, under, orientations):
+    """Predicate for the folder / type / orientation filters.
+
+    types: None = all, [] = nothing. Audio and rows without recorded
+    dimensions are not affected by the orientation filter.
+    """
+    hidden = tuple(h + "/" for h in hidden)
+    wanted = set(orientations or ())
+    if wanted >= {"horizontal", "vertical", "square"}:
+        wanted = set()
+
+    def allowed(row):
+        if hidden and row["path"].startswith(hidden):
+            return False
+        if under and not row["path"].startswith(under.rstrip("/") + "/"):
+            return False
+        if types is not None and row["type"] not in types:
+            return False
+        if wanted and row["type"] in ("video", "image"):
+            label = _orientation_label(row["width"], row["height"])
+            if label and label not in wanted:
+                return False
+        return True
+
+    return allowed
+
+
+def search_full(q, types=None, limit=80, under=None, orientations=None,
+                include_partial=False):
+    """Search and describe the outcome.
+
+    Assets matching every word come first. Assets matching only some words are
+    returned when nothing matches them all, or when include_partial is set.
+    """
+    index = search_index()
+    conn = connect()
+    hidden = hidden_roots(conn)
+    conn.close()
+    found = index.search(q, _row_filter(hidden, types, under, orientations))
+    full, partial = found["full"], found["partial"]
+    mode = ("browse" if found.get("browse")
+            else "partial" if partial and not full else "all")
+    matches = full + partial if include_partial or not full else full
+    partial_ids = {r["id"] for r in partial}
+    results = [dict(r, missing=not os.path.exists(r["path"]),
+                    partial=r["id"] in partial_ids)
+               for r in matches[:limit]]
+    return {"results": results, "total": len(matches), "mode": mode,
+            "more_partial": len(partial) if full and not include_partial else 0,
+            "corrections": found["corrections"], "words": found["words"]}
+
+
+def search(q, types=None, limit=80, under=None, orientations=None,
+           include_partial=False):
+    """Search index. types is a list like ['video','image'] or None for all."""
+    return search_full(q, types, limit, under, orientations,
+                       include_partial)["results"]
+
+
+EXPORT_HEADERS = [
+    "ID", "Name", "Type", "Extension", "Description",
+    "Keywords (All)", "AI Keywords", "Filename Keywords",
+    "Path", "Folder", "Width", "Height", "Orientation",
+    "Duration (s)", "Size (Bytes)", "Size (MB)", "Modified", "Indexed At",
+]
+
+
+def _orientation_label(w, h):
+    if w and h:
+        if w > h:
+            return "horizontal"
+        if h > w:
+            return "vertical"
+        return "square"
+    return ""
+
+
+def _format_mtime(mtime):
+    if mtime is None:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(mtime)).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return ""
+
+
+def _row_to_export_values(r):
+    path = r.get("path") or ""
+    folder = os.path.dirname(path) if path else ""
+    w = r.get("width")
+    h = r.get("height")
+    dur = r.get("duration")
+    size = r.get("size")
+    return [
+        r.get("id"),
+        r.get("name") or "",
+        r.get("type") or "",
+        r.get("ext") or "",
+        r.get("description") or "",
+        r.get("keywords") or "",
+        r.get("model_keywords") or "",
+        r.get("name_keywords") or "",
+        path,
+        folder,
+        w if w is not None else "",
+        h if h is not None else "",
+        _orientation_label(w, h),
+        round(float(dur), 2) if dur is not None else "",
+        size if size is not None else "",
+        round(float(size) / (1024 * 1024), 2) if size is not None else "",
+        _format_mtime(r.get("mtime")),
+        r.get("indexed_at") or "",
+    ]
+
+
+def export_rows(scope="all", q="", types=None, under=None, orientations=None,
+                include_partial=False):
+    """Fetch rows for export, either the full database or current filtered search."""
+    if scope == "filtered":
+        return search(q, types, limit=1_000_000, under=under,
+                      orientations=orientations, include_partial=include_partial)
+    conn = connect()
+    ensure_schema(conn)
+    return [dict(r) for r in conn.execute("SELECT * FROM files ORDER BY path ASC")]
+
+
+def build_export(fmt="xlsx", scope="all", q="", types=None, under=None,
+                 orientations=None, include_partial=False):
+    """Build an export payload in xlsx, csv, or json format.
+
+    Returns (bytes_data, content_type, filename).
+    """
+    fmt = (fmt or "xlsx").lower().strip().lstrip(".")
+    if fmt not in ("xlsx", "csv", "json"):
+        raise ValueError(f"Unsupported export format: {fmt}")
+
+    rows = export_rows(scope=scope, q=q, types=types, under=under,
+                       orientations=orientations, include_partial=include_partial)
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    suffix = "_filtered" if scope == "filtered" else ""
+    filename = f"asset_index{suffix}_{ts}.{fmt}"
+
+    if fmt == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(EXPORT_HEADERS)
+        for r in rows:
+            writer.writerow(_row_to_export_values(r))
+        return buf.getvalue().encode("utf-8-sig"), "text/csv; charset=utf-8", filename
+
+    if fmt == "json":
+        records = []
+        for r in rows:
+            vals = _row_to_export_values(r)
+            records.append({
+                "id": vals[0],
+                "name": vals[1],
+                "type": vals[2],
+                "ext": vals[3],
+                "description": vals[4],
+                "keywords": vals[5],
+                "model_keywords": vals[6],
+                "name_keywords": vals[7],
+                "path": vals[8],
+                "folder": vals[9],
+                "width": vals[10] if vals[10] != "" else None,
+                "height": vals[11] if vals[11] != "" else None,
+                "orientation": vals[12],
+                "duration": vals[13] if vals[13] != "" else None,
+                "size": vals[14] if vals[14] != "" else None,
+                "size_mb": vals[15] if vals[15] != "" else None,
+                "modified": vals[16],
+                "indexed_at": vals[17],
+            })
+        payload = json.dumps(records, indent=2, ensure_ascii=False).encode("utf-8")
+        return payload, "application/json; charset=utf-8", filename
+
+    # Excel (.xlsx)
+    try:
+        import openpyxl
+        from openpyxl.styles import Font, PatternFill, Alignment
+    except ImportError as e:
+        raise RuntimeError("openpyxl is not installed. Run: pip3 install openpyxl") from e
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Assets"
+
+    header_font = Font(bold=True, color="1F2937")
+    header_fill = PatternFill(start_color="E5E7EB", end_color="E5E7EB", fill_type="solid")
+
+    ws.append(EXPORT_HEADERS)
+    for cell in ws[1]:
+        cell.font = header_font
+        cell.fill = header_fill
+        cell.alignment = Alignment(vertical="center")
+
     for r in rows:
-        d = dict(r)
-        d["missing"] = not os.path.exists(d["path"])
-        results.append(d)
-    if not HAS_FTS and terms:
-        results.sort(key=lambda d: -sum(t in (d["name"] + " " +
-                     (d["description"] or "") + " " + (d["keywords"] or "")).lower()
-                     for t in terms))
-        results = results[:limit]
-    return results
+        ws.append(_row_to_export_values(r))
+
+    ws.freeze_panes = "A2"
+    if ws.dimensions:
+        ws.auto_filter.ref = ws.dimensions
+
+    col_widths = [8, 32, 10, 10, 45, 45, 40, 30, 55, 45, 10, 10, 12, 13, 14, 11, 20, 20]
+    for idx, width in enumerate(col_widths, start=1):
+        col_letter = openpyxl.utils.get_column_letter(idx)
+        ws.column_dimensions[col_letter].width = width
+
+    # Summary sheet
+    ws_sum = wb.create_sheet("Summary")
+    ws_sum.append(["Asset Manager Database Export", ""])
+    ws_sum["A1"].font = Font(bold=True, size=13)
+    ws_sum.append(["Exported At", datetime.now().strftime("%Y-%m-%d %H:%M:%S")])
+    ws_sum.append(["Scope", "Filtered Search" if scope == "filtered" else "Entire Database"])
+    ws_sum.append(["Total Assets", len(rows)])
+
+    type_counts = {}
+    total_bytes = 0
+    for r in rows:
+        t = r.get("type") or "unknown"
+        type_counts[t] = type_counts.get(t, 0) + 1
+        if r.get("size"):
+            total_bytes += int(r["size"])
+
+    ws_sum.append(["Total Size (MB)", round(total_bytes / (1024 * 1024), 2)])
+    ws_sum.append(["", ""])
+    ws_sum.append(["Type", "Count"])
+    for cell in ws_sum[7]:
+        cell.font = header_font
+        cell.fill = header_fill
+    for t in sorted(type_counts):
+        ws_sum.append([t, type_counts[t]])
+
+    ws_sum.column_dimensions["A"].width = 28
+    ws_sum.column_dimensions["B"].width = 24
+
+    out = io.BytesIO()
+    wb.save(out)
+    return (
+        out.getvalue(),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename,
+    )
 
 
 def counts(conn):
@@ -922,6 +1215,48 @@ def folder_tree():
     return out
 
 
+def _reveal_in_finder(path):
+    """Reveal path in Finder, reusing the front Finder window if one is open."""
+    script = """
+on run argv
+    set targetFile to POSIX file (item 1 of argv) as alias
+    tell application "Finder"
+        if (count of Finder windows) > 0 then
+            set target of front Finder window to container of targetFile
+            select targetFile
+        else
+            reveal targetFile
+        end if
+        activate
+    end tell
+end run
+"""
+    try:
+        res = subprocess.run(
+            ["osascript", "-e", script, path],
+            capture_output=True, text=True, timeout=5
+        )
+        if res.returncode == 0:
+            return
+    except Exception:
+        pass
+    subprocess.run(["open", "-R", path], check=False)
+
+
+def _ollama_status():
+    """Lightweight check of Ollama's background state (never loads or runs a model)."""
+    try:
+        with urllib.request.urlopen(OLLAMA_URL + "/api/ps", timeout=0.4) as r:
+            data = json.loads(r.read().decode())
+        models = data.get("models") or []
+        if models:
+            names = [m.get("name") or m.get("model") or "model" for m in models]
+            return "loaded: " + ", ".join(names)
+        return "idle"
+    except Exception:
+        return "off"
+
+
 def status_payload():
     conn = connect()
     roots = [r["path"] for r in conn.execute(
@@ -942,9 +1277,10 @@ def status_payload():
         "errors": STATE["errors"][-5:], "error_count": len(STATE["errors"]),
         "last": STATE["last"], "counts": counts(conn),
         "total_files": n, "roots": roots, "folders": folders,
-        "has_fts": HAS_FTS, "cancel": STATE["cancel"],
+        "cancel": STATE["cancel"],
         "scan_folder": STATE.get("scan_folder", ""),
         "scan_types": STATE.get("scan_types", []),
+        "ollama": _ollama_status(),
     }
 
 
@@ -1122,49 +1458,92 @@ def pick_folder_and_register():
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "AssetManager/1.0"
+    timeout = 30        # drop connections that never send a request
 
     def log_message(self, *a):
         pass
 
-    def _send(self, body, code=200, ctype="application/json"):
+    def _send(self, body, code=200, ctype="application/json", headers=None):
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        if headers:
+            for k, v in headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
 
+    @staticmethod
+    def _parse_filter_params(qs):
+        q = qs.get("q", [""])[0]
+        type_params = qs.get("type", [])
+        types = []
+        for tp in type_params:
+            types.extend([t.strip() for t in tp.split(",") if t.strip()])
+        types = [t for t in types if t.strip()]
+        if "none" in types:
+            types = []
+        else:
+            types = [t for t in types if t in ("video", "image", "audio")]
+            if not types:
+                types = None
+        under = qs.get("under", [""])[0] or None
+        orient_params = qs.get("orient", [])
+        orientations = []
+        for op in orient_params:
+            orientations.extend([o.strip().lower() for o in op.split(",") if o.strip()])
+        orientations = [o for o in orientations if o in ("horizontal", "vertical", "square")]
+        return q, types, under, orientations or None
+
+    def _local_request(self):
+        """Refuse other web sites: a page you visit can reach 127.0.0.1 too."""
+        port = self.server.server_address[1]
+        hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        origin = self.headers.get("Origin")
+        return (self.headers.get("Host") in hosts and
+                (origin is None or origin in {f"http://{h}" for h in hosts}))
+
+    @closes_connections
     def do_GET(self):
+        if not self._local_request():
+            self._send({"error": "forbidden"}, 403)
+            return
         u = urlparse(self.path)
         qs = parse_qs(u.query)
         if u.path == "/":
             try:
                 self._send(HTML_PATH.read_bytes(), ctype="text/html; charset=utf-8")
-            except OSError:
-                self._send({"error": "index.html not found"}, 500)
+            except OSError as e:
+                self._send({"error": f"index.html not readable: {e}"}, 500)
         elif u.path == "/api/search":
-            q = qs.get("q", [""])[0]
-            type_params = qs.get("type", [])
-            # Support both ?type=video,image and ?type=video&type=image
-            types = []
-            for tp in type_params:
-                types.extend([t.strip() for t in tp.split(",") if t.strip()])
-            types = [t for t in types if t.strip()]  # Keep all non-empty types including "none"
-            # Special handling for "none" type (from UI when all checkboxes unchecked)
-            if "none" in types:
-                types = []  # Empty list = no matching results
-            else:
-                # Filter to only valid types
-                types = [t for t in types if t in ("video", "image", "audio")]
-                if not types:
-                    types = None  # No type param = all types
+            q, types, under, orientations = self._parse_filter_params(qs)
             try:
-                limit = min(int(qs.get("limit", ["80"])[0] or 80), 1000)
+                limit = max(1, min(int(qs.get("limit", ["80"])[0] or 80), 10000))
             except ValueError:
                 limit = 80
-            under = qs.get("under", [""])[0] or None
-            self._send({"results": search(q, types, limit, under)})
+            self._send(search_full(q, types, limit, under, orientations,
+                                   qs.get("partial", [""])[0] == "1"))
+        elif u.path == "/api/export":
+            fmt = qs.get("format", ["xlsx"])[0]
+            scope = qs.get("scope", ["all"])[0]
+            q, types, under, orientations = self._parse_filter_params(qs)
+            try:
+                data, ctype, fname = build_export(
+                    fmt=fmt, scope=scope, q=q, types=types,
+                    under=under, orientations=orientations,
+                    include_partial=qs.get("partial", [""])[0] == "1",
+                )
+                self._send(
+                    data,
+                    ctype=ctype,
+                    headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+                )
+            except ValueError as e:
+                self._send({"error": str(e)}, 400)
+            except Exception as e:
+                self._send({"error": f"Export failed: {e}"}, 500)
         elif u.path == "/api/status":
             self._send(status_payload())
         elif u.path == "/api/tree":
@@ -1176,24 +1555,33 @@ class Handler(BaseHTTPRequestHandler):
             frag, params = root_where(hidden)
             rows = conn.execute("""
                 SELECT f.* FROM files f
-                WHERE ({}) AND EXISTS (
-                    SELECT 1 FROM files f2 
-                    WHERE f2.id != f.id 
-                    AND f2.size = f.size 
-                    AND f2.name = f.name
-                )
+                JOIN (SELECT name, size FROM files
+                      GROUP BY name, size HAVING COUNT(*) > 1) d
+                  ON d.name = f.name AND d.size = f.size
+                WHERE {}
                 ORDER BY f.name, f.size, f.path
             """.format("1=1" + frag), params).fetchall()
             results = [dict(r) for r in rows]
+            # the search box and filters narrow the duplicates list too
+            q, types, under, orientations = self._parse_filter_params(qs)
+            if q or types is not None or under or orientations:
+                keep = {r["id"] for r in search(
+                    q, types, 1_000_000, under, orientations)}
+                results = [r for r in results if r["id"] in keep]
             for r in results:
                 r["missing"] = not os.path.exists(r["path"])
-            self._send({"results": results, "count": len(results)})
+            self._send({"results": results, "count": len(results),
+                        "total": len(results), "mode": "duplicates"})
         elif u.path == "/api/backups":
             self._send({"backups": list_backups()})
         else:
             self._send({"error": "not found"}, 404)
 
+    @closes_connections
     def do_POST(self):
+        if not self._local_request():
+            self._send({"error": "forbidden"}, 403)
+            return
         try:
             length = int(self.headers.get("Content-Length", 0) or 0)
             body = json.loads(self.rfile.read(length).decode() or "{}")
@@ -1287,11 +1675,10 @@ class Handler(BaseHTTPRequestHandler):
                 deleted, errors = [], []
                 for backup_path in paths:
                     try:
-                        p = Path(backup_path)
-                        if not p.exists():
-                            errors.append(f"{p.name}: not found")
-                        elif not str(p).startswith(str(BACKUP_DIR)):
-                            errors.append(f"{p.name}: not a backup file")
+                        p = _backup_file(backup_path)
+                        if not p:
+                            errors.append(
+                                f"{Path(backup_path).name}: not a backup file")
                         else:
                             p.unlink()
                             deleted.append(backup_path)
@@ -1308,7 +1695,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/reveal":
             p = body.get("path", "")
             if p and os.path.exists(p):
-                subprocess.run(["open", "-R", p], check=False)
+                _reveal_in_finder(p)
                 self._send({"ok": True})
             else:
                 self._send({"ok": False, "error": "file not found"}, 404)
@@ -1343,30 +1730,170 @@ class Handler(BaseHTTPRequestHandler):
                             "keywords": row["keywords"] if row else ""})
             else:
                 self._send({"ok": False, "error": "reanalyze failed"}, 500)
+        elif self.path == "/api/shutdown":
+            STATE["cancel"] = True
+            self._send({"ok": True})
+            def _stop():
+                time.sleep(0.1)
+                os._exit(0)
+            threading.Thread(target=_stop, daemon=True).start()
         else:
             self._send({"error": "not found"}, 404)
 
 
-def cmd_serve():
-    conn = connect()
-    ensure_schema(conn)
-    n = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
-    roots = [r["path"] for r in conn.execute("SELECT path FROM roots")]
+# ---------------------------------------------------------------- startup ---
 
-    server = None
-    port = None
-    for p in PORTS:
-        try:
-            server = ThreadingHTTPServer(("127.0.0.1", p), Handler)
-            port = p
-            break
-        except OSError:
-            continue
-    if not server:
-        print("Could not bind a port (8765-8769 all busy).", file=sys.stderr)
-        sys.exit(1)
 
+def _raise_file_limit(wanted=4096):
+    """Safety margin: apps opened from Finder may only keep 256 files open."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if hard != resource.RLIM_INFINITY:
+        wanted = min(wanted, hard)
+    if soft != resource.RLIM_INFINITY and soft < wanted:
+        with contextlib.suppress(OSError, ValueError):
+            resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+
+
+@contextlib.contextmanager
+def _startup_lock(timeout=60):
+    """One startup at a time. macOS drops the lock if the holder crashes."""
+    folder = Path.home() / "Library" / "Caches" / "AssetManager"
+    folder.mkdir(parents=True, exist_ok=True)
+    name = hashlib.sha256(str(SCRIPT_DIR).encode()).hexdigest()[:16]
+    with open(folder / f"{name}.lock", "w") as f:
+        deadline = time.time() + timeout
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.time() > deadline:
+                    raise RuntimeError("another start of Asset Manager is stuck")
+                time.sleep(0.1)
+        yield
+
+
+def _output(*cmd):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=15).stdout
+
+
+def _is_our_server(pid):
+    """True only for a process running this folder's asset_manager.py server."""
+    command = _output("/bin/ps", "-ww", "-o", "command=", "-p", str(pid)).strip()
+    if command.endswith(" serve --open"):
+        command = command[:-len(" --open")]
+    if command.endswith(" serve"):
+        command = command[:-len(" serve")]
+    if command.endswith(f" {SCRIPT_DIR}/asset_manager.py"):
+        return True
+    if not re.search(r"python[\d.]* (\./)?asset_manager\.py$", command, re.I):
+        return False
+    # started with a relative path: the working folder tells which copy it is
+    cwd = _output("/usr/sbin/lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn")
+    return f"n{SCRIPT_DIR}" in cwd.splitlines()
+
+
+def _our_servers():
+    """[(port, pid)] of this folder's servers, healthy or not."""
+    found = []
+    for port in PORTS:
+        pids = _output("/usr/sbin/lsof", "-nP", "-t", f"-iTCP:{port}", "-sTCP:LISTEN")
+        found += [(port, int(p)) for p in pids.split() if _is_our_server(int(p))]
+    return found
+
+
+def _healthy(port, tries=3, timeout=4):
+    """Does the server really answer? A scan does not stop it from answering."""
     url = f"http://127.0.0.1:{port}"
+    for attempt in range(tries):
+        if attempt:
+            time.sleep(0.3)
+        try:
+            with urllib.request.urlopen(url + "/", timeout=timeout) as r:
+                r.read()
+            with urllib.request.urlopen(url + "/api/status", timeout=timeout) as r:
+                if "total_files" in json.loads(r.read()):
+                    return True
+        except (OSError, ValueError, http.client.HTTPException):
+            pass
+    return False
+
+
+def _running(pid):
+    state = _output("/bin/ps", "-o", "stat=", "-p", str(pid)).strip()
+    return bool(state) and not state.startswith("Z")
+
+
+def _stop_server(pid):
+    """Stop a stuck server of ours: politely first, by force if that fails."""
+    for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+        if not _running(pid) or not _is_our_server(pid):
+            return
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, sig)
+        deadline = time.time() + wait
+        while time.time() < deadline:
+            if not _running(pid):
+                return
+            time.sleep(0.1)
+    raise RuntimeError(f"could not stop the stuck server (process {pid})")
+
+
+def _in_use(port):
+    with socket.socket() as s:
+        s.settimeout(1)
+        return s.connect_ex(("127.0.0.1", port)) != errno.ECONNREFUSED
+
+
+def _bind_server():
+    for port in PORTS:
+        if _in_use(port):       # some other program: leave it alone
+            continue
+        with contextlib.suppress(OSError):
+            return ThreadingHTTPServer(("127.0.0.1", port), Handler), port
+    raise RuntimeError(f"ports {PORTS[0]}-{PORTS[-1]} are all used by other programs")
+
+
+def _start_or_find():
+    """(server, port), or (None, port) when a working server already runs."""
+    with _startup_lock():
+        healthy = None
+        for port, pid in _our_servers():
+            if _healthy(port):
+                healthy = healthy or port
+            else:
+                print(f"Stopping a stuck Asset Manager (process {pid}, "
+                      f"port {port})", file=sys.stderr, flush=True)
+                _stop_server(pid)
+        if healthy:
+            return None, healthy
+        server, port = _bind_server()
+        # answer before the lock is released, so that a second click never
+        # mistakes a server that is still starting for a stuck one
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server, port
+
+
+def cmd_serve(open_page=False):
+    _raise_file_limit()
+    try:
+        server, port = _start_or_find()
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        print(f"Asset Manager could not start: {e}", file=sys.stderr)
+        sys.exit(1)
+    url = f"http://127.0.0.1:{port}"
+    open_page = open_page or sys.stdout.isatty()
+    if server is None:
+        print(f"Asset Manager is already running at {url}", flush=True)
+        if open_page:
+            subprocess.run(["open", url], check=False)
+        return
+
+    with connection_scope():
+        conn = connect()
+        ensure_schema(conn)
+        n = conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
+        roots = [r["path"] for r in conn.execute("SELECT path FROM roots")]
     print(f"Asset Manager is running at {url}   (Ctrl+C to stop)")
     print(f"Indexed assets: {n}")
     if roots:
@@ -1379,10 +1906,11 @@ def cmd_serve():
     if n == 0 and roots:
         print("Index is empty — starting initial scan in the background...")
         threading.Thread(target=run_scan, daemon=True).start()
-    if sys.stdout.isatty():
+    sys.stdout.flush()
+    if open_page:
         subprocess.run(["open", url], check=False)
     try:
-        server.serve_forever()
+        threading.Event().wait()
     except KeyboardInterrupt:
         print("\nStopped.")
 
@@ -1424,6 +1952,27 @@ def cmd_roots():
         print(r["path"] + ("" if r["enabled"] else "   (hidden — re-add to show)"))
 
 
+def cmd_export(args):
+    fmt = None
+    out_path = None
+    for a in args:
+        if a.startswith("--format="):
+            fmt = a.split("=", 1)[1]
+        elif a in ("xlsx", "csv", "json"):
+            fmt = a
+        elif not out_path:
+            out_path = a
+    if out_path and not fmt:
+        ext = os.path.splitext(out_path)[1].lstrip(".").lower()
+        if ext in ("xlsx", "csv", "json"):
+            fmt = ext
+    fmt = fmt or "xlsx"
+    data, _, default_name = build_export(fmt=fmt, scope="all")
+    target = Path(out_path) if out_path else Path(default_name)
+    target.write_bytes(data)
+    print(f"Exported database to {target.resolve()} ({len(data)} bytes)")
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "serve"
     if cmd == "add" and len(sys.argv) > 2:
@@ -1432,6 +1981,8 @@ def main():
         cmd_remove(sys.argv[2])
     elif cmd == "roots":
         cmd_roots()
+    elif cmd == "export":
+        cmd_export(sys.argv[2:])
     elif cmd == "scan":
         conn = connect()
         ensure_schema(conn)
@@ -1454,7 +2005,7 @@ def main():
             print(f"\nDone in {last['seconds']}s — "
                   f"{last['added']} indexed, {last['failed']} failed")
     elif cmd == "serve":
-        cmd_serve()
+        cmd_serve(open_page="--open" in sys.argv[2:])
     else:
         print(__doc__)
         sys.exit(1)

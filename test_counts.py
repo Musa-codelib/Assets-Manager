@@ -56,7 +56,8 @@ def assert_tree_matches_db(label):
 
     # roots sum == status total
     status = am.status_payload()
-    roots_sum = sum(r["count"] for r in tree)
+    # status leaves hidden folders out, so compare against visible roots only
+    roots_sum = sum(r["count"] for r in tree if r["enabled"])
     check(f"[{label}] roots sum == status total_files",
           roots_sum == status["total_files"],
           f"tree={roots_sum} status={status['total_files']}")
@@ -70,7 +71,7 @@ if os.path.exists(am.DB_PATH):
     # a live tree-vs-DB comparison race and report false mismatches.
     import sqlite3 as _sq
     snap_path = tempfile.mktemp(prefix="am_snap_", suffix=".db")
-    _src = _sq.connect(str(am.DB_PATH))
+    _src = _sq.connect(am.DB_PATH.as_uri() + "?mode=ro", uri=True)
     _dst = _sq.connect(snap_path)
     _src.backup(_dst)          # consistent copy even mid-write (WAL-safe)
     _dst.close()
@@ -92,6 +93,10 @@ else:
 # ------------------------------------------------------- synthetic edge cases
 print("\n=== 2. Synthetic tree (edge cases) ===")
 tmp = tempfile.mkdtemp(prefix="am_count_test_")
+# these rows are made up: keep them out of the real index
+_real_db = am.DB_PATH
+_db_dir = tempfile.mkdtemp(prefix="am_count_db_")
+am.DB_PATH = type(am.DB_PATH)(_db_dir) / "index.db"
 try:
     # Build a nasty structure:
     #   root/                    <- files directly in root
@@ -181,19 +186,8 @@ try:
         am.DB_PATH = _orig_db
         os.unlink(snap_path)
 finally:
-    # clean up test rows but keep the real DB intact
-    try:
-        conn = am.connect()
-        conn.execute("DELETE FROM files WHERE path LIKE ? ESCAPE '\\'",
-                     (am._like_escape(tmp) + "/%",))
-        conn.execute("DELETE FROM roots WHERE path=?", (tmp,))
-        conn.commit()
-        left = conn.execute("SELECT COUNT(*) FROM files WHERE path LIKE ? ESCAPE '\\'",
-                            (am._like_escape(tmp) + "/%",)).fetchone()[0]
-        if left:
-            print(f"  WARN  cleanup left {left} rows for {tmp}")
-    except Exception as e:
-        print(f"  WARN  cleanup failed: {e}")
+    am.DB_PATH = _real_db
+    shutil.rmtree(_db_dir, ignore_errors=True)
     shutil.rmtree(tmp, ignore_errors=True)
 
 

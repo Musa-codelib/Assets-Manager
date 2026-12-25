@@ -236,6 +236,16 @@
   .actions { display: flex; gap: 4px; white-space: nowrap; }
   .missing { color: var(--danger); font-weight: bold; font-size: 11px; margin-left: 4px; }
   .empty { color: var(--muted); text-align: center; padding: 60px 20px; }
+  .summary {
+    position: sticky; top: 0; z-index: 5; display: flex; gap: 8px; flex-wrap: wrap;
+    align-items: center; padding: 5px 10px; font-size: 11px; color: var(--muted);
+    background: var(--paper); border-bottom: 1px solid var(--light);
+  }
+  .summary b { color: var(--ink); }
+  .morewrap { text-align: center; padding: 10px; }
+  .why { margin: 2px 0 0 21px; font-size: 11px; color: var(--muted); }
+  mark { background: #ffe680; color: #000; padding: 0; }
+  body.dark mark { background: #7a6400; color: #fff; }
 
   .pathchip {
     display: inline-flex; align-items: center; gap: 6px;
@@ -281,9 +291,12 @@
   }
   #taskbar button { font-size: 11px; padding: 3px 10px; }
   .tray {
-    margin-left: auto; padding: 3px 10px; font-size: 11px; min-width: 66px;
+    padding: 3px 10px; font-size: 11px; min-width: 66px;
     text-align: center;
     box-shadow: inset 1px 1px 0 var(--shadow), inset -1px -1px 0 var(--hilite);
+  }
+  .tray-right {
+    margin-left: auto; display: flex; align-items: center; gap: 4px;
   }
 
   #toast {
@@ -333,6 +346,7 @@
         <button id="btnSide" title="Show / hide the folder sidebar">🗂 Sidebar</button>
         <button id="btnAdd" title="Choose a folder to index">＋ Add Folder</button>
         <button id="btnBackup" title="Manage index backups">📦 Backups</button>
+        <button id="btnExport" title="Export database as Excel (.xlsx), CSV, or JSON">📤 Export</button>
         <button id="btnUpdate" class="primary" title="Scan for new / changed files">Refresh Index</button>
         <button id="btnTheme" title="Switch between the classic and night theme">🌙 Theme</button>
       </div>
@@ -344,7 +358,7 @@
       </div>
 
       <div class="controls">
-        <input id="q" type="search" placeholder="Search assets…" autofocus>
+        <input id="q" type="search" placeholder="Search assets… (e.g. car -night, &quot;black background&quot;)" autofocus>
         <div id="pathchip" class="pathchip hidden" title="">
           <span id="pcname"></span><button id="pcx" title="Clear folder filter">✕</button>
         </div>
@@ -352,6 +366,11 @@
           <label><input type="checkbox" data-t="video" checked> Video</label>
           <label><input type="checkbox" data-t="image" checked> Image</label>
           <label><input type="checkbox" data-t="audio" checked> Audio</label>
+        </div>
+        <div class="typechecks" id="orientchecks" title="Filter videos &amp; images by orientation" style="border-left:1px solid var(--shadow);padding-left:10px;">
+          <label><input type="checkbox" data-o="horizontal"> Horizontal</label>
+          <label><input type="checkbox" data-o="vertical"> Vertical</label>
+          <label><input type="checkbox" data-o="square"> Square</label>
         </div>
       </div>
 
@@ -380,6 +399,48 @@
             </label>
             <span id="backupSelCount" style="font-size:11px;color:var(--muted);margin-left:auto;"></span>
             <button id="btnDeleteSelected" class="small" style="color:var(--danger);" disabled>Delete Selected</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="exportModal" class="hidden" style="position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.5);z-index:200;display:flex;align-items:center;justify-content:center;">
+        <div style="background:var(--face);padding:20px;min-width:380px;max-width:460px;box-shadow:4px 4px 0 rgba(0,0,0,0.3);">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+            <h3 style="margin:0;font-size:14px;">📤 Export Database</h3>
+            <button id="closeExportModal" style="padding:2px 8px;">✕</button>
+          </div>
+          <div style="font-size:12px;margin-bottom:12px;color:var(--muted);">
+            Export indexed assets with descriptions, keywords, paths, and metadata.
+          </div>
+          <div style="margin-bottom:14px;">
+            <div style="font-size:11px;font-weight:bold;margin-bottom:6px;">Format</div>
+            <div style="display:flex;gap:14px;font-size:12px;">
+              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+                <input type="radio" name="exportFmt" value="xlsx" checked> Excel (.xlsx)
+              </label>
+              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+                <input type="radio" name="exportFmt" value="csv"> CSV (.csv)
+              </label>
+              <label style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+                <input type="radio" name="exportFmt" value="json"> JSON (.json)
+              </label>
+            </div>
+          </div>
+          <div style="margin-bottom:18px;">
+            <div style="font-size:11px;font-weight:bold;margin-bottom:6px;">What to export</div>
+            <div style="display:flex;flex-direction:column;gap:6px;font-size:12px;">
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                <input type="radio" name="exportScope" value="all" checked> Entire database
+              </label>
+              <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                <input type="radio" name="exportScope" value="filtered"> Current search &amp; filters
+              </label>
+            </div>
+            <div id="exportFilterHint" style="font-size:11px;color:var(--muted);margin-top:6px;"></div>
+          </div>
+          <div style="display:flex;gap:8px;justify-content:flex-end;">
+            <button id="cancelExportModal" class="small">Cancel</button>
+            <button id="confirmExportModal" class="small primary">Download Export</button>
           </div>
         </div>
       </div>
@@ -426,7 +487,11 @@
     <input type="checkbox" id="btnDupes" title="Show/hide duplicate files (same name + same size)">
     <span>Duplicates</span>
   </label>
-  <span class="tray" id="clock"></span>
+  <div class="tray-right">
+    <span class="tray" id="ollamaStatus" title="Ollama background status (read-only check, never loads models)">Ollama: …</span>
+    <span class="tray" id="clock"></span>
+    <button id="btnQuitApp" class="danger" title="Stop the Asset Manager background server and quit">Quit</button>
+  </div>
 </div>
 
 <div id="toast"></div>
@@ -434,8 +499,10 @@
 <script>
 const $ = s => document.querySelector(s);
 const ICON = { video: "🎬", image: "🖼️", audio: "🔊" };
-let curTypes = ["video", "image", "audio"], curPath = null, lastStatus = null, debounceTimer = null;
+let curTypes = ["video", "image", "audio"], curOrients = [], curPath = null, lastStatus = null, debounceTimer = null;
 let showDupes = false;  // duplicates mode toggle
+let curLimit = 0, includePartial = false, searchSeq = 0, lastViewKey = "";
+const PAGE = { search: 80, browse: 500 };
 let lastTree = null, treeSeeded = false;
 const treeOpen = new Set();
 
@@ -471,8 +538,10 @@ function renderStatus(s) {
   if (total) bits.push(`${total.toLocaleString()} assets` +
     ` · ${c.video || 0} video · ${c.image || 0} image · ${c.audio || 0} audio`);
   else bits.push("index is empty");
-  if (!s.has_fts) bits.push("(⚠ FTS5 unavailable — basic search mode)");
   $("#sub").textContent = bits.join("   ·   ");
+
+  const ol = s.ollama || "off";
+  $("#ollamaStatus").textContent = `Ollama: ${ol}`;
 
   const p = $("#progress");
   if (s.running) {
@@ -568,6 +637,50 @@ function setPathFilter(p) {
   renderTree();
 }
 
+const foldText = s => s.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase();
+
+// wrap matched words in <mark>; returns safe HTML
+function highlighter(words) {
+  const list = (words || []).filter(w => w.length > 1)
+    .sort((a, b) => b.length - a.length)
+    .map(w => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (!list.length) return esc;
+  const re = new RegExp(list.join("|"), "giu");
+  return text => {
+    text = String(text ?? "");
+    let out = "", end = 0, m;
+    re.lastIndex = 0;
+    while ((m = re.exec(text))) {
+      const i = m.index, before = text[i - 1] || "";
+      // short words only at the start of a word, so "man" skips "Ottoman"
+      const starts = !/\p{L}/u.test(before) ||
+        (/\p{Ll}/u.test(before) && /\p{Lu}/u.test(text[i]));
+      if (!starts && m[0].length < 5) continue;
+      out += esc(text.slice(end, i)) + `<mark>${esc(m[0])}</mark>`;
+      end = i + m[0].length;
+    }
+    return out + esc(text.slice(end));
+  };
+}
+
+function summaryHTML(res) {
+  const n = res.total ?? res.results.length;
+  const s = n === 1 ? "" : "s";
+  const bits = [];
+  if (res.mode === "duplicates") bits.push(`<b>${n.toLocaleString()}</b> duplicate file${s}`);
+  else if (res.mode === "browse") bits.push(`<b>${n.toLocaleString()}</b> asset${s}, newest first`);
+  else if (res.mode === "partial")
+    bits.push(`Nothing matches every word — <b>${n.toLocaleString()}</b> partial match${n === 1 ? "" : "es"}`);
+  else bits.push(`<b>${n.toLocaleString()}</b> match${n === 1 ? "" : "es"}`);
+  const fixed = Object.entries(res.corrections || {});
+  if (fixed.length) bits.push("Showing " + fixed.map(([typed, used]) =>
+    `<b>${esc(used)}</b> for “${esc(typed)}”`).join(", "));
+  if (res.results.length < n) bits.push(`showing ${res.results.length.toLocaleString()}`);
+  if (res.more_partial)
+    bits.push(`<button class="small" data-more="partial">Also show ${res.more_partial.toLocaleString()} partial matches</button>`);
+  return `<div class="summary">${bits.join(" · ")}</div>`;
+}
+
 function renderResults(res) {
   const box = $("#results");
   if (!res.results.length) {
@@ -590,23 +703,37 @@ function renderResults(res) {
     box.innerHTML = `<div class="empty">${msg}</div>`;
     return;
   }
-  box.innerHTML = res.results.map(r => {
+  const mark = highlighter(res.words);
+  const matched = new Set(res.words || []);
+  const rest = (res.total ?? res.results.length) - res.results.length;
+  box.innerHTML = summaryHTML(res) + res.results.map(r => {
     const meta = [];
     if (r.type === "video" && r.duration) meta.push(r.duration.toFixed(1) + "s");
-    if (r.type === "video" && r.width) meta.push(r.width + "×" + r.height);
+    if ((r.type === "video" || r.type === "image") && r.width && r.height) meta.push(r.width + "×" + r.height);
     meta.push(humanSize(r.size));
+    let orientLabel = "";
+    if ((r.type === "video" || r.type === "image") && r.width && r.height) {
+      orientLabel = r.width > r.height ? "Horizontal" : (r.width < r.height ? "Vertical" : "Square");
+    }
     const kw = r.keywords || "";
+    // matched only in hidden keywords? say which, so the result makes sense
+    const shown = foldText(`${r.name} ${r.description || ""} ${r.path}`);
+    const why = kw.split(", ").filter(k => foldText(k).split(/[^\p{L}\p{N}]+/u)
+      .some(w => matched.has(w) && !shown.includes(w))).slice(0, 4);
     return `<div class="item">
       <div class="row1">
         <span class="icon">${ICON[r.type] || "📄"}</span>
-        <span class="name">${esc(r.name)}</span>
+        <span class="name">${mark(r.name)}</span>
+        ${r.partial ? `<span class="badge">PARTIAL</span>` : ""}
         <span class="badge">${esc((r.ext || "").replace(".", "").toUpperCase())}</span>
+        ${orientLabel ? `<span class="badge">${orientLabel}</span>` : ""}
         ${r.missing ? `<span class="missing">⚠ file missing</span>` : ""}
         <span class="meta">${meta.join(" · ")}</span>
       </div>
-      ${r.description ? `<div class="desc">${esc(r.description)}</div>` : ""}
+      ${r.description ? `<div class="desc">${mark(r.description)}</div>` : ""}
+      ${why.length ? `<div class="why">keywords: ${mark(why.join(", "))}</div>` : ""}
       <div class="row3">
-        <span class="path">${esc(r.path)}</span>
+        <span class="path">${mark(r.path)}</span>
         <span class="actions">
           <button class="small" data-act="reveal" data-p="${esc(r.path)}" ${r.missing ? "disabled" : ""}>Reveal</button>
           <button class="small" data-act="copy" data-p="${esc(r.path)}">Copy Path</button>
@@ -625,27 +752,42 @@ function renderResults(res) {
         </div>
       </div>
     </div>`;
-  }).join("");
+  }).join("") + (rest > 0 ? `<div class="morewrap"><button data-more="page">` +
+    `Show more (${rest.toLocaleString()} left)</button></div>` : "");
+}
+
+function filterParams() {
+  const params = new URLSearchParams();
+  const q = $("#q").value.trim();
+  if (q) params.set("q", q);
+  if (curPath) params.set("under", curPath);
+  // FIX: if NO types are checked, send explicit empty filter (shows nothing)
+  // rather than omitting the parameter (which means "all types")
+  if (curTypes.length === 0) params.set("type", "none");
+  else if (curTypes.length < 3) params.set("type", curTypes.join(","));
+  if (curOrients.length > 0 && curOrients.length < 3) params.set("orient", curOrients.join(","));
+  return params;
 }
 
 async function runSearch() {
+  const params = filterParams();
+  const q = params.get("q");
+  // a new query or filter starts again from the top
+  const viewKey = `${showDupes}&${params}`;
+  const fresh = viewKey !== lastViewKey;
+  if (fresh) { lastViewKey = viewKey; curLimit = 0; includePartial = false; }
+  const seq = ++searchSeq;
+  let res;
   if (showDupes) {
-    const res = await api("/api/duplicates");
-    renderResults(res);
-    return;
+    res = await api(`/api/duplicates?${params}`);
+  } else {
+    params.set("limit", curLimit || (q ? PAGE.search : PAGE.browse));
+    if (includePartial) params.set("partial", "1");
+    res = await api(`/api/search?${params}`);
   }
-  const q = $("#q").value.trim();
-  const limit = q ? 80 : 500;   // browse view shows more of the library at once
-  const under = curPath ? `&under=${encodeURIComponent(curPath)}` : "";
-  // FIX: if NO types are checked, send explicit empty filter (shows nothing)
-  // rather than omitting the parameter (which means "all types")
-  const typeQ = curTypes.length === 0 
-    ? "&type=none"  // impossible type name = empty result set
-    : curTypes.length < 3 
-      ? "&type=" + curTypes.join(",") 
-      : "";
-  const res = await api(`/api/search?q=${encodeURIComponent(q)}${typeQ}&limit=${limit}${under}`);
+  if (seq !== searchSeq) return;   // a newer search answered first
   renderResults(res);
+  if (fresh) $("#results").scrollTop = 0;
 }
 
 async function loadStatus() {
@@ -659,12 +801,34 @@ $("#q").addEventListener("input", () => {
   clearTimeout(debounceTimer);
   debounceTimer = setTimeout(runSearch, 180);
 });
+// "/" or Cmd/Ctrl+K jumps to the search box, Esc clears it
+document.addEventListener("keydown", e => {
+  const typing = /^(INPUT|TEXTAREA)$/.test(document.activeElement.tagName) &&
+    document.activeElement.type !== "checkbox";
+  if ((e.key === "/" && !typing) || (e.key.toLowerCase() === "k" && (e.metaKey || e.ctrlKey))) {
+    e.preventDefault();
+    $("#q").focus();
+    $("#q").select();
+  } else if (e.key === "Escape" && document.activeElement === $("#q")) {
+    e.preventDefault();
+    $("#q").value = "";
+    runSearch();
+  }
+});
 $("#typechecks").addEventListener("change", e => {
   const cb = e.target.closest('input[data-t]');
   if (!cb) return;
   curTypes = [...document.querySelectorAll('#typechecks input[data-t]:checked')]
     .map(c => c.dataset.t);
   // Debounce to prevent race conditions when multi-clicking
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(runSearch, 180);
+});
+$("#orientchecks").addEventListener("change", e => {
+  const cb = e.target.closest('input[data-o]');
+  if (!cb) return;
+  curOrients = [...document.querySelectorAll('#orientchecks input[data-o]:checked')]
+    .map(c => c.dataset.o);
   clearTimeout(debounceTimer);
   debounceTimer = setTimeout(runSearch, 180);
 });
@@ -765,6 +929,74 @@ $("#closeBackupModal").addEventListener("click", () => {
   document.getElementById("backupModal").classList.add("hidden");
 });
 
+// Export database modal
+function updateExportHint() {
+  const parts = [];
+  const q = $("#q").value.trim();
+  if (q) parts.push(`query: "${q}"`);
+  if (curPath) parts.push(`folder: ${curPath.split("/").pop() || curPath}`);
+  if (curTypes.length < 3) parts.push(`types: ${curTypes.length ? curTypes.join(", ") : "none"}`);
+  if (curOrients.length > 0 && curOrients.length < 3) parts.push(`orientation: ${curOrients.join(", ")}`);
+  $("#exportFilterHint").textContent = parts.length
+    ? `Active filters: ${parts.join(" · ")}`
+    : "No active filters (same as entire database).";
+}
+
+$("#btnExport").addEventListener("click", () => {
+  updateExportHint();
+  document.getElementById("exportModal").classList.remove("hidden");
+});
+$("#closeExportModal").addEventListener("click", () => {
+  document.getElementById("exportModal").classList.add("hidden");
+});
+$("#cancelExportModal").addEventListener("click", () => {
+  document.getElementById("exportModal").classList.add("hidden");
+});
+$("#confirmExportModal").addEventListener("click", async () => {
+  const fmt = document.querySelector('input[name="exportFmt"]:checked')?.value || "xlsx";
+  const scope = document.querySelector('input[name="exportScope"]:checked')?.value || "all";
+  const btn = $("#confirmExportModal");
+  const prevText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Exporting…";
+
+  try {
+    const params = scope === "filtered" ? filterParams() : new URLSearchParams();
+    params.set("format", fmt);
+    params.set("scope", scope);
+    if (scope === "filtered" && includePartial) params.set("partial", "1");
+    const res = await fetch(`/api/export?${params.toString()}`);
+    if (!res.ok) {
+      let errMsg = `Export failed (${res.status})`;
+      try {
+        const j = await res.json();
+        if (j && j.error) errMsg = j.error;
+      } catch (_) {}
+      toast(errMsg);
+      return;
+    }
+    const blob = await res.blob();
+    const disp = res.headers.get("Content-Disposition") || "";
+    const match = disp.match(/filename="([^"]+)"/);
+    const filename = match ? match[1] : `asset_index.${fmt}`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    document.getElementById("exportModal").classList.add("hidden");
+    toast(`Exported ${filename}`);
+  } catch (err) {
+    toast("Export failed: " + (err.message || err));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prevText;
+  }
+});
+
 $("#btnCreateBackup").addEventListener("click", async () => {
   const res = await api("/api/backup", { method: "POST", body: JSON.stringify({ reason: "manual" }) });
   if (res.created) {
@@ -803,13 +1035,19 @@ $("#results").addEventListener("click", async e => {
   if (kbt) {
     // FIX: Look up panel by data-path attribute instead of reconstructing ID
     // This avoids the esc() mismatch issue with special characters
-    const path = kbt.dataset.kbtoggle;
-    const panel = document.querySelector(`.kwpanel[data-path="${esc(path)}"]`);
+    const panel = kbt.closest(".row4").querySelector(".kwpanel");
     if (panel) {
       const open = panel.classList.toggle("show");
       kbt.classList.toggle("open", open);
       kbt.textContent = open ? "Hide Index" : "See Index";
     }
+    return;
+  }
+  const more = e.target.closest("button[data-more]");
+  if (more) {
+    if (more.dataset.more === "partial") includePartial = true;
+    else curLimit = document.querySelectorAll("#results .item").length + 200;
+    runSearch();
     return;
   }
   const b = e.target.closest("button[data-act]");
@@ -825,7 +1063,7 @@ $("#results").addEventListener("click", async e => {
       body: JSON.stringify({ path: p, keywords: kw }) });
     if (res.ok) {
       ta.value = kw.replace(/, /g, "\n");
-      toast("Keywords saved — re-search to see the change");
+      toast("Keywords saved");
     } else {
       toast(res.error || "Save failed");
     }
@@ -1112,7 +1350,24 @@ if (localStorage.getItem("am_side") === "0" ||
 loadStatus();
 loadTree();
 runSearch();
-setInterval(loadStatus, 1500);
+const statusTimer = setInterval(loadStatus, 1500);
+
+$("#btnQuitApp").addEventListener("click", async () => {
+  if (!confirm("Quit Asset Manager and stop the background server?")) return;
+  $("#btnQuitApp").disabled = true;
+  try {
+    const res = await api("/api/shutdown", { method: "POST", body: "{}" });
+    if (!res || !res.ok) {
+      $("#btnQuitApp").disabled = false;
+      toast("Restart server once (pkill -f asset_manager.py) to enable Quit");
+      return;
+    }
+  } catch (_) {}
+  clearInterval(statusTimer);
+  $("#sub").textContent = "Server stopped.";
+  $("#ollamaStatus").textContent = "Offline";
+  $("#results").innerHTML = '<div class="empty">Asset Manager has been shut down. You can close this tab.</div>';
+});
 
 // --- retro chrome -----------------------------------------------------------
 function tick() {
